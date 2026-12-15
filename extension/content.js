@@ -586,6 +586,18 @@
   function processMessageElement(container, text) {
     if (!container || !text || container === document.body || container === document.documentElement) return;
 
+    // Handshake first: the injected user prompt itself contains the ###WB_TOOL### syntax
+    // example, so checking tool-call first rendered the whole system prompt as the card intro.
+    if (text.includes('[SYSTEM: WebBridge') || text.includes('[ENVIRONMENT NOTICE')) {
+      container.classList.remove('wb-hidden-turn');
+      container.removeAttribute('aria-hidden');
+      const marker = text.includes('[SYSTEM: WebBridge') ? '[SYSTEM: WebBridge' : '[ENVIRONMENT NOTICE';
+      const userText = text.slice(0, text.indexOf(marker)).trim();
+      const sysDetail = text.slice(text.indexOf(marker)).trim();
+      applyCollapseCard(container, 'handshake', 'WebBridge Connected', (unrestricted ? 'Global' : (workspace?.split(/[\\/]/).pop() || 'Local')), sysDetail, userText);
+      return;
+    }
+
     if (text.includes('###WB_TOOL###')) {
       container.classList.remove('wb-hidden-turn');
       container.removeAttribute('aria-hidden');
@@ -606,16 +618,6 @@
       const targetMatch = text.match(/\[([^\]]+)\]/);
       const subtitle = targetMatch ? targetMatch[1] : (error ? 'Gagal' : 'Sukses');
       applyCollapseCard(container, error ? 'tool-error' : 'tool-result', command, subtitle, text.slice(text.indexOf(TP) + TP.length).trim());
-      return;
-    }
-
-    if (text.includes('[SYSTEM: WebBridge') || text.includes('[ENVIRONMENT NOTICE')) {
-      container.classList.remove('wb-hidden-turn');
-      container.removeAttribute('aria-hidden');
-      const marker = text.includes('[SYSTEM: WebBridge') ? '[SYSTEM: WebBridge' : '[ENVIRONMENT NOTICE';
-      const userText = text.slice(0, text.indexOf(marker)).trim();
-      const sysDetail = text.slice(text.indexOf(marker)).trim();
-      applyCollapseCard(container, 'handshake', 'WebBridge Connected', (unrestricted ? 'Global' : (workspace?.split(/[\\/]/).pop() || 'Local')), sysDetail, userText);
       return;
     }
 
@@ -919,7 +921,26 @@ RULES:
   }
 
   // ── Parser ──
+  // Chat sites render markdown, so "E:\\tes\\rtx.md" written by the AI reaches textContent
+  // as "E:\tes\rtx.md" — valid JSON whose \t and \r decode to TAB/CR. Paths never contain
+  // control chars, so map them back to the backslash sequences they came from.
+  const PATH_KEYS = ['path', 'file_path', 'filePath', 'file', 'filename', 'filepath', 'target', 'target_file', 'targetFile', 'source', 'src', 'from', 'destination', 'dst', 'to', 'cwd', 'dir', 'directory', 'folder'];
+  const CTRL_BACK = { '\t': '\\t', '\r': '\\r', '\n': '\\n', '\f': '\\f', '\b': '\\b', '\v': '\\v' };
+  function repairPaths(call) {
+    const p = call && call.params;
+    if (!p || typeof p !== 'object') return call;
+    for (const k of PATH_KEYS) {
+      if (typeof p[k] === 'string') p[k] = p[k].replace(/[\t\r\n\f\b\v]/g, c => CTRL_BACK[c]);
+    }
+    if (Array.isArray(p.paths)) p.paths = p.paths.map(s => typeof s === 'string' ? s.replace(/[\t\r\n\f\b\v]/g, c => CTRL_BACK[c]) : s);
+    return call;
+  }
+
   function parse(text) {
+    return repairPaths(parseRaw(text));
+  }
+
+  function parseRaw(text) {
     if (!text || typeof text !== 'string') return null;
 
     // Normalize smart / curly quotes and special unicode spaces
@@ -928,13 +949,13 @@ RULES:
       .replace(/[\u2018\u2019\u201A\u201B\u2032\u2035]/g, "'")
       .replace(/[\u00A0\u2000-\u200B\u202F\u205F]/g, ' ');
 
-    let candidateText = normalized;
+    // Marker required: without it any answer containing JSON with a "name"/"command"
+    // key (e.g. a package.json sample) was executed as a tool call.
     const wbIndex = normalized.lastIndexOf('###WB_TOOL###');
-    if (wbIndex >= 0) {
-      const afterWb = normalized.slice(wbIndex + '###WB_TOOL###'.length);
-      const endIndex = afterWb.indexOf('###END_WB_TOOL###');
-      candidateText = endIndex >= 0 ? afterWb.slice(0, endIndex) : afterWb;
-    }
+    if (wbIndex < 0) return null;
+    const afterWb = normalized.slice(wbIndex + '###WB_TOOL###'.length);
+    const endIndex = afterWb.indexOf('###END_WB_TOOL###');
+    let candidateText = endIndex >= 0 ? afterWb.slice(0, endIndex) : afterWb;
 
     // Strip markdown code fence if wrapped in ```json ... ```
     candidateText = candidateText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
@@ -1165,96 +1186,6 @@ RULES:
         : `${ind}📄 ${i.name}\n`;
     }
     return o;
-  }
-
-  // ── Session ──
-  let startingSession = false;
-
-  async function startSession(retry = 0) {
-    if (sessionStarted || startingSession) return;
-    startingSession = true;
-    try {
-      await _startSession(retry);
-    } finally {
-      startingSession = false;
-    }
-  }
-
-  async function _startSession(retry = 0) {
-    if (sessionStarted) return;
-    showNotif('🔗 Menghubungkan...');
-    const s = await getStatus();
-    bridgeConnected = s.connected; workspace = s.workspace; unrestricted = Boolean(s.unrestricted);
-    if (!bridgeConnected) { showNotif('❌ Server belum aktif!\nJalankan start.bat', 'error'); return; }
-    if (!workspace && !unrestricted) { showNotif('❌ Workspace belum diset!\nBuka popup WebBridge', 'error'); return; }
-    try { tools = await callTool('list_tools'); } catch (_) { tools = []; }
-
-    const inp = await waitForInput(30000);
-    if (!inp) {
-      if (retry < 3) {
-        log(`Input not ready, retry ${retry + 1}/3 in 3s`);
-        await sleep(3000);
-        return startSession(retry + 1);
-      }
-      showNotif('❌ Input chat tidak ditemukan', 'error');
-      return;
-    }
-
-    // Tampilkan notifikasi ✅ SEGERA setelah koneksi dan workspace berhasil divalidasi!
-    sessionStarted = true;
-    updateFAB();
-    showNotif(`✅ Terhubung ke WebBridge!\n📁 ${unrestricted ? '🌐 Global Access' : (workspace ? (workspace.split(/[\\/]/).pop() || workspace) : 'workspace')}`);
-    await sleep(40);
-
-    setRunning(true);
-    updateFAB();
-
-    // Cek apakah respon assistant terakhir sudah ada tool call yang belum dieksekusi
-    const currentAssistant = getLastAssistantText();
-    const existingTc = parse(currentAssistant);
-    let success = false;
-    if (existingTc) {
-      log('Executing existing pending tool call:', existingTc.command);
-      const targetPath = existingTc.params?.path || existingTc.params?.file || '';
-      addActivityLog('running', `⚙️ ${existingTc.command}`, targetPath);
-      showStatus('running', `${existingTc.command} ${targetPath}`.trim());
-      try {
-        const result = await runTool(existingTc.command, existingTc.params);
-        addActivityLog('success', `✅ ${existingTc.command}`, targetPath ? `${targetPath} sukses` : 'Sukses');
-        showStatus('running', `Lanjut: ${existingTc.command} sukses...`);
-        success = await sendAndProcess(`${TP} "${existingTc.command}":\n${fmt(result)}\n\n[SYSTEM: Tool execution succeeded. If more files need to be created/modified, proceed immediately to the next tool call (e.g. create_file or write_file). Do NOT stop or present code in chat without saving it to disk.]`);
-      } catch (e) {
-        if (isContextInvalidatedError(e)) {
-          showReloadPrompt();
-          setRunning(false);
-          sessionStarted = false;
-          updateFAB();
-          return;
-        }
-        if (!isAbort(e)) {
-          addActivityLog('error', `❌ ${existingTc.command}`, typeof e === 'string' ? e : (e.message || 'Gagal'));
-          showStatus('error', `${existingTc.command} gagal`);
-          success = await sendAndProcess(`${TP} ERROR "${existingTc.command}": ${e.message || e}`);
-        }
-      }
-    } else {
-      // Jalankan handshake pesan pertama
-      success = await sendAndProcess(sysPrompt(tools));
-    }
-
-    if (!success) {
-      if (!lastRunAborted) sessionStarted = false;
-      setRunning(false);
-      updateFAB();
-      return;
-    }
-
-    lastMsgCount = totalMsgCount();
-    previousAssistantText = getLastAssistantText();
-    setRunning(false);
-    updateFAB();
-    revealFinalResponse();
-    showNotif(`🟢 WebBridge aktif di ${P.name}!`);
   }
 
   // ── Watch ──
@@ -1624,6 +1555,9 @@ RULES:
       log('Resumed existing WebBridge session');
     }
 
+    // Treat whatever is already on screen as handled: otherwise opening an old chat
+    // re-executes the last tool call from history (write/delete/run_command).
+    previousAssistantText = getLastAssistantText();
     watch();
     setupUserSendInterceptor();
   }

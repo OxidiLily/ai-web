@@ -34,16 +34,13 @@ Atau double-click `server/start.bat` (Windows).
 
 ### 3. Sync Workspace VS Code (Windows)
 
-1. Pastikan server WebBridge berjalan (`server/start.bat`).
-2. Di VS Code, buka folder project yang ingin dipakai.
-3. Install dependency companion sekali dari terminal di folder `vscode/`: `npm install`.
-4. Buka folder `vscode/` di VS Code, lalu tekan `F5` untuk menjalankan companion dalam Extension Development Host.
-5. Di jendela VS Code yang membuka project target, jalankan command palette → `WebBridge: Sync Active Workspace`.
-6. Popup browser menampilkan folder aktif. Bridge membatasi baca/tulis ke folder itu.
+Urutan penentuan workspace saat server start:
 
-Catatan: F5 menjalankan companion hanya di Extension Development Host. Untuk penggunaan biasa, pasang companion sebagai VS Code extension atau jalankan sync dari jendela Development Host yang membuka project target.
+1. Argumen CLI: `start.bat "C:\path\to\project"` / `node server.js "C:\path\to\project"`.
+2. Workspace tersimpan di `server/workspace.json` (hasil Set Workspace terakhir).
+3. Auto-detect folder VS Code terakhir dari `%APPDATA%\Code\User\globalStorage\storage.json`.
 
-Fallback: masukkan path workspace dari popup WebBridge jika tidak memakai companion VS Code.
+Bisa diganti kapan saja lewat popup WebBridge → Set Workspace. Bridge membatasi baca/tulis ke folder itu (kecuali Global Access aktif).
 
 ### 4. Gunakan
 

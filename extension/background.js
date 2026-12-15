@@ -230,12 +230,13 @@ async function sendBridge(msg) {
     const id = msg.id || msgId();
     msg.id = id;
     
-    // Set timeout untuk pending request
+    // run_command may legally run up to 120 s on the server; don't give up before it does
+    const cmdTimeout = msg.type === 'run_command' ? Math.min(parseInt(msg.payload?.timeout) || 30000, 120000) : 0;
     const timeout = setTimeout(() => { 
       console.warn(`[WB] Request ${id} timed out`);
       pending.delete(id);
       reject({ message: 'Timeout', id }); 
-    }, 30000);
+    }, Math.max(30000, cmdTimeout + 5000));
     
     pending.set(id, { resolve, reject, timeout });
     

@@ -395,6 +395,12 @@ function killProcessTree(child) {
   }
 }
 
+function saveWorkspaceState(extra) {
+  let saved = {};
+  try { saved = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf-8')); } catch (_) {}
+  fs.writeFileSync(WORKSPACE_FILE, JSON.stringify({ ...saved, ...extra }, null, 2));
+}
+
 const handlers = {
   ping: (payload, id) => ({ id, type: 'result', payload: { pong: true, time: Date.now() } }),
 
@@ -405,11 +411,7 @@ const handlers = {
 
   set_unrestricted: (payload, id) => {
     unrestricted = Boolean(payload.enabled ?? payload.unrestricted ?? true);
-    try {
-      const saved = fs.existsSync(WORKSPACE_FILE) ? JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf-8')) : {};
-      saved.unrestricted = unrestricted;
-      fs.writeFileSync(WORKSPACE_FILE, JSON.stringify(saved, null, 2));
-    } catch (_) {}
+    try { saveWorkspaceState({ unrestricted }); } catch (_) {}
     console.log(`[bridge] Global Access (Unrestricted): ${unrestricted ? 'ENABLED' : 'DISABLED'}`);
     return { id, type: 'result', payload: { unrestricted, set: true } };
   },
@@ -421,7 +423,7 @@ const handlers = {
       throw new BridgeError(`Not a valid directory: ${payload.path}`, 'INVALID_PATH');
     }
     workspace = fs.realpathSync(p);
-    fs.writeFileSync(WORKSPACE_FILE, JSON.stringify({ path: workspace, updated: new Date().toISOString() }, null, 2));
+    saveWorkspaceState({ path: workspace, updated: new Date().toISOString(), source: undefined });
     console.log(`[workspace] Set to: ${workspace}`);
     return { id, type: 'result', payload: { workspace, set: true } };
   },
@@ -433,7 +435,7 @@ const handlers = {
       throw new BridgeError(`Not a valid VS Code workspace: ${payload.path}`, 'INVALID_PATH');
     }
     workspace = fs.realpathSync(p);
-    fs.writeFileSync(WORKSPACE_FILE, JSON.stringify({ path: workspace, updated: new Date().toISOString(), source: 'vscode' }, null, 2));
+    saveWorkspaceState({ path: workspace, updated: new Date().toISOString(), source: 'vscode' });
     console.log(`[workspace] VS Code active folder: ${workspace}`);
     return { id, type: 'result', payload: { workspace, set: true } };
   },
@@ -837,7 +839,14 @@ const wss = new WebSocketServer({
   maxPayload: 128 * 1024 * 1024,
   verifyClient: (info, cb) => {
     const origin = info.origin || '';
-    if (!origin || origin === 'null' || origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://') || origin.startsWith('safari-web-extension://') || origin.startsWith('http://127.0.0.1') || origin.startsWith('http://localhost')) {
+    // Exact scheme/hostname match: prefix checks let http://localhost.evil.com through,
+    // and 'null' (sandboxed iframe on any site) must not reach run_command.
+    let u = null;
+    try { u = new URL(origin); } catch (_) {}
+    const ok = !origin ||
+      (u && ['chrome-extension:', 'moz-extension:', 'safari-web-extension:'].includes(u.protocol)) ||
+      (u && u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname));
+    if (ok) {
       cb(true);
     } else {
       console.log(`[bridge] Rejected WebSocket origin: ${origin}`);
