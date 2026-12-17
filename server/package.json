@@ -4,7 +4,8 @@
   "description": "Local WebSocket bridge for AI web chat file access",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test ../test/content.test.js ../test/server.test.js ../test/background.test.js"
   },
   "dependencies": {
     "ws": "^8.16.0"

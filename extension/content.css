@@ -28,20 +28,6 @@
   --wb-badge-border: rgba(2, 132, 199, 0.25);
 }
 
-/* Tool/system turns must never render or remain selectable. */
-.wb-hidden-turn {
-  opacity: 0 !important;
-  pointer-events: none !important;
-  position: absolute !important;
-  left: -99999px !important;
-  top: 0 !important;
-  width: 1px !important;
-  height: 1px !important;
-  overflow: hidden !important;
-  margin: 0 !important;
-  padding: 0 !important;
-}
-
 /* Card container */
 .wb-card {
   margin: 12px 0;

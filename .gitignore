@@ -4,7 +4,7 @@ package-lock.json.bak
 
 # ── Runtime / user-specific state (jangan di-commit) ──
 server/workspace.json
-.log
+*.log
 logs/
 
 # ── Temp & backup files ──
@@ -31,15 +31,15 @@ desktop.ini
 # ── Editor / IDE ──
 .vscode/
 .idea/
-.iml
-.suo
-.user
-.sublime-
+*.iml
+*.suo
+*.user
+*.sublime-*
 
 # ── Env & secrets ──
 .env
-.env.
-.pem
+.env.*
+*.pem
 *.key
 
 # ── Build artifacts (kalau ada) ──

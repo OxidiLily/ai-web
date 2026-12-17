@@ -46,7 +46,7 @@ async function connect() {
   // Another call may have opened a socket while we were reading storage
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   rejectPending({ message: 'Disconnected' }); // anything still waiting belongs to the old socket
-  console.log(`[WB] Connecting to ${url}`);
+  console.log(`[WB] Connecting to ${url.split('?')[0]}`); // the query holds the token
   
   try { 
     ws = new WebSocket(url); 
@@ -182,7 +182,9 @@ async function sendBridge(msg) {
     msg.id = id;
     
     // run_command may legally run up to 120 s on the server; don't give up before it does
-    const cmdTimeout = msg.type === 'run_command' ? Math.min(parseInt(msg.payload?.timeout) || 30000, 120000) : 0;
+    // below 1000 means seconds, as in server.js
+    const asked = Math.max(parseInt(msg.payload?.timeout) || 0, 0) || 30000;
+    const cmdTimeout = msg.type === 'run_command' ? Math.min(asked < 1000 ? asked * 1000 : asked, 120000) : 0;
     const timeout = setTimeout(() => { 
       console.warn(`[WB] Request ${id} timed out`);
       pending.delete(id);
@@ -256,7 +258,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (command === 'set_unrestricted') {
               bridgeInfo.unrestricted = result.unrestricted;
               broadcastStatus();
-            } else if ((command === 'set_workspace' || command === 'vscode_workspace') && result.workspace) {
+            } else if (command === 'set_workspace' && result.workspace) {
               bridgeInfo.workspace = result.workspace;
               broadcastStatus();
             }

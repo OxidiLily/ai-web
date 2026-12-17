@@ -129,7 +129,7 @@
   PROVIDERS['chat.qwenlm.ai'] = PROVIDERS['chat.qwen.ai'];
   PROVIDERS['tongyi.aliyun.com'] = PROVIDERS['chat.qwen.ai'];
 
-  const host = (window.WB_OVERRIDE_HOST || window.location.hostname).replace(/^www\./, '');
+  const host = window.location.hostname.replace(/^www\./, '');
   const P = PROVIDERS[host] || PROVIDERS[window.location.hostname];
   if (!P) return;
 
@@ -139,9 +139,10 @@
   let awaiting = false;         // a message was sent and its reply has not been handled yet
   let freshChat = false;        // first message of an empty chat: the site still changes the URL once
   let userSends = 0;            // real sends by the user, not the agent's synthetic ones
+  let commandRunning = false;
   let lastUrl = location.href;
   let lastMsgCount = 0;
-  let previousAssistantText = '';
+  let previousReply = { el: null, count: 0, text: '' };
   let lastSendAt = 0;
   let rateLimitBlockedUntil = 0;
   // Stop / countdown state
@@ -167,6 +168,9 @@
   function endSession() {
     enabled = sessionStarted = awaiting = freshChat = false;
     if (runController) runController.abort();
+    // shortcut: the bridge cancels every tab's command, add request ids if two tabs run commands at once
+    if (commandRunning) callTool('cancel_running').catch(() => {});
+    commandRunning = false;
     updateFAB();
   }
 
@@ -207,11 +211,15 @@
   const ASK_TOOLS = new Set(['run_command', 'open_app', 'close_app',
     'delete_file', 'delete', 'remove', 'remove_file', 'unlink', 'rm', 'delete_dir', 'delete_directory', 'remove_dir', 'remove_directory', 'rmdir']);
   const MAX_REVIEW = 1500; // browsers cut long dialogs, which would hide the end of a command
+  // Other tools run these on their own, so writing them is as good as running a command.
+  // shortcut: matches the name as written, a Windows short name (HUSKY~1) gets past it
+  const AUTORUN = /(^|[\\/])(\.husky|\.vscode|package\.json)[. ]*($|[\\/:])/i;
 
   function refusal(cmd, params) {
     if (cmd === 'invalid_json') return 'Blok tool rusak atau terpotong, tidak dijalankan. Kirim ulang JSON lengkap diakhiri ###END_WB_TOOL###. File besar: pecah jadi beberapa langkah.';
     const write = WRITE_TOOLS.has(cmd);
-    if (READ_TOOLS.has(cmd) || (write && !unrestricted)) return null;
+    const autorun = write && Object.entries(params).some(([k, v]) => (PATH_KEYS.includes(k) || k === 'name') && AUTORUN.test(v));
+    if (READ_TOOLS.has(cmd) || (write && !unrestricted && !autorun)) return null;
     if (!write && !ASK_TOOLS.has(cmd)) return `Tool "${cmd}" tidak boleh dipanggil dari chat.`;
     // For writes the question is where, so the file content is left out of the dialog
     const shown = write ? Object.fromEntries(Object.entries(params).filter(([k]) => PATH_KEYS.includes(k) || k === 'name' || k === 'paths')) : params;
@@ -229,12 +237,13 @@
     awaiting = freshChat = false; // one send, one tool run
     const why = refusal(cmd, params);
     if (why) return Promise.reject(new Error(why));
+    commandRunning = cmd === 'run_command';
     return new Promise((ok, no) => {
       const onAbort = () => no(newAbort());
       signal.addEventListener('abort', onAbort, { once: true });
       callTool(cmd, params).then(
-        r => { signal.removeEventListener('abort', onAbort); ok(r); },
-        e => { signal.removeEventListener('abort', onAbort); no(e); }
+        r => { commandRunning = false; signal.removeEventListener('abort', onAbort); ok(r); },
+        e => { commandRunning = false; signal.removeEventListener('abort', onAbort); no(e); }
       );
     });
   }
@@ -265,7 +274,7 @@
 
     // 6) mark the current chat state as handled, so the watch loop does not
     //    resume a half-finished tool call from the interrupted answer
-    previousAssistantText = getLastAssistantText();
+    previousReply = snapshot();
     lastMsgCount = totalMsgCount();
     activeWait = null;
     stopping = false;
@@ -429,6 +438,16 @@
     const els = getAssistantEls();
     return els.length ? P.getText(els[els.length - 1]) : '';
   }
+
+  function snapshot() {
+    const els = getAssistantEls();
+    const el = els[els.length - 1];
+    return { el, count: els.length, text: el ? P.getText(el) : '' };
+  }
+
+  // The AI may answer with exactly the same text twice, so a new element counts as new too.
+  // shortcut: a list that drops old messages as it adds new ones keeps the count level and hides that
+  const isNewReply = (now, before) => !!now.text && (now.text !== before.text || (now.count > before.count && now.el !== before.el));
 
   function detectRateLimit() {
     const phrases = ['messages too frequent','message too frequent','too frequent','try again later','rate limit','rate_limit_reached','消息发送过于频繁','发送消息的频率过快','请求过于频繁','操作过于频繁'];
@@ -633,8 +652,6 @@
     // Handshake first: the injected user prompt itself contains the ###WB_TOOL### syntax
     // example, so checking tool-call first rendered the whole system prompt as the card intro.
     if (text.includes('[SYSTEM: WebBridge') || text.includes('[ENVIRONMENT NOTICE')) {
-      container.classList.remove('wb-hidden-turn');
-      container.removeAttribute('aria-hidden');
       const marker = text.includes('[SYSTEM: WebBridge') ? '[SYSTEM: WebBridge' : '[ENVIRONMENT NOTICE';
       const userText = text.slice(0, text.indexOf(marker)).trim();
       const sysDetail = text.slice(text.indexOf(marker)).trim();
@@ -642,20 +659,16 @@
       return;
     }
 
-    if (text.includes('###WB_TOOL###')) {
-      container.classList.remove('wb-hidden-turn');
-      container.removeAttribute('aria-hidden');
-      const call = parse(text);
-      const command = call?.command || 'Tool';
+    const call = text.includes('###WB_TOOL###') ? parse(text) : null;
+    if (call) {
+      const command = call.command === 'invalid_json' ? 'Tool' : call.command;
       const detail = text.slice(text.indexOf('###WB_TOOL###')).trim();
       const intro = text.slice(0, text.indexOf('###WB_TOOL###')).trim();
-      applyCollapseCard(container, 'tool-call', command, call?.params?.path || '', detail, intro);
+      applyCollapseCard(container, 'tool-call', command, call.params.path || '', detail, intro);
       return;
     }
 
     if (text.includes(TP)) {
-      container.classList.remove('wb-hidden-turn');
-      container.removeAttribute('aria-hidden');
       const match = text.match(/⚙WB⚙ (?:ERROR )?"([^"]+)"/);
       const command = match?.[1] || 'Tool';
       const error = text.includes(`${TP} ERROR`);
@@ -665,8 +678,6 @@
       return;
     }
 
-    container.classList.remove('wb-hidden-turn');
-    container.removeAttribute('aria-hidden');
     removeCard(container);
   }
 
@@ -709,8 +720,6 @@
     const latest = msgs[msgs.length - 1];
     if (latest && !latest.text.includes('###WB_TOOL###') && !latest.text.includes(TP)) {
       const container = P.getTurnContainer(latest.el);
-      container.classList.remove('wb-hidden-turn');
-      container.removeAttribute('aria-hidden');
       container.style.display = '';
       removeCard(container);
     }
@@ -754,13 +763,27 @@
       gWait += 40;
     }
 
-    const input = await waitForInput();
+    let input = await waitForInput();
     if (!input) { log('No input found'); return false; }
     checkAbort();
+    const isCE = input.isContentEditable || input.getAttribute('contenteditable') === 'true';
+
+    // The user may be typing: their draft is not ours to wipe. Our own report, put back
+    // by the site after a refused send, starts with TP and is not a draft.
+    const isDraft = el => {
+      const v = (isCE ? el.textContent : el.value) || '';
+      return v.trim() !== '' && !v.includes(TP);
+    };
+    if (isDraft(input)) {
+      const sends = userSends;
+      showStatus('running', 'Menunggu kolom chat kosong…');
+      showNotif('⏸ Kolom chat berisi ketikan Anda. Kirim atau kosongkan agar agent lanjut.');
+      while (isDraft(input = P.input() || input)) await sleepA(300);
+      if (userSends !== sends) throw newAbort(); // they took over, the held result is dropped
+    }
     input.focus();
     await sleep(20);
 
-    const isCE = input.isContentEditable || input.getAttribute('contenteditable') === 'true';
     const initialUserCount = getUserMsgs().length;
 
     const setInputContent = () => {
@@ -867,8 +890,7 @@
     const startLimit = P.name === 'DeepSeek' ? 120000 : 60000;
     while (waited < startLimit) {
       if (aborted()) return false;
-      const current = getLastAssistantText();
-      if (P.isGenerating() || (current && current !== baseline)) break;
+      if (P.isGenerating() || isNewReply(snapshot(), baseline)) break;
       if (waited > 0 && waited % 1000 === 0 && detectRateLimit()) {
         log('Rate limit terdeteksi saat menunggu respons');
         return false;
@@ -904,7 +926,7 @@
     const wsPath = workspace || 'Global System';
     const globalNotice = unrestricted
       ? 'GLOBAL ACCESS ACTIVE: Full live execution access across all drives (C:, D:, E:, etc.).'
-      : `WORKSPACE: ${wsPath}`;
+      : `WORKSPACE: ${wsPath} (only files inside it can be accessed)`;
 
     return `[ENVIRONMENT NOTICE: LOCAL AGENT BRIDGE ATTACHED]
 You have LIVE EXECUTION tools connected to the user's local computer via WebBridge.
@@ -920,12 +942,12 @@ Tool syntax (respond with ONLY this, no other text). Always put the whole block,
 \`\`\`\`
 
 Available tools: list_tree, search_files, read_file, create_file, write_file, edit_file, delete_file, open_app, close_app, list_apps, run_command.
-Examples: list_tree {"path":"C:\\Users"} | read_file {"path":"file.txt"} | create_file {"path":"new.py","content":"..."}
+Examples: list_tree {"path":"."} | read_file {"path":"file.txt"} | create_file {"path":"new.py","content":"..."}
 
 RULES:
 1. You HAVE local file access RIGHT NOW. Never refuse or suggest manual alternatives.
 2. Use ###WB_TOOL### syntax immediately, inside the four-backtick code block.
-3. One tool call per response. Chain after receiving results.`;
+3. One tool call per response, with nothing after the code block. Chain after receiving results.`;
   }
 
   function sanitizeJsonString(str) {
@@ -982,19 +1004,22 @@ RULES:
     return repairPaths(parseRaw(text));
   }
 
+  // What a code block can leave behind its text: fences and toolbar buttons
+  const CODE_BLOCK_CHROME = /^(?:\s|`|copy code|copy|download|salin|复制|下载)*$/i;
+
   function parseRaw(text) {
     if (!text || typeof text !== 'string') return null;
 
-    // Marker required: without it any answer containing JSON with a "name"/"command"
-    // key (e.g. a package.json sample) was executed as a tool call.
-    const start = text.lastIndexOf('###WB_TOOL###');
-    if (start < 0) return null;
-    const rest = text.slice(start + '###WB_TOOL###'.length);
-    const end = rest.indexOf('###END_WB_TOOL###');
+    // A marker followed by "{" is a call, anywhere else it is only mentioned. The first one
+    // counts, so a file whose content mentions the markers can still be written.
+    const open = /###WB_TOOL###(?=[\s`]*(?:json\s*)?\{)/.exec(text);
+    if (!open) return null;
+    const rest = text.slice(open.index + '###WB_TOOL###'.length);
+    const end = rest.lastIndexOf('###END_WB_TOOL###');
     const body = (end >= 0 ? rest.slice(0, end) : rest).trim()
       .replace(/^`{3,}(?:json)?\s*/i, '').replace(/\s*`{3,}$/, '').trim();
     // A block that cannot be read is reported back to the AI, never guessed at
-    const broken = body.includes('{') ? { command: 'invalid_json', params: {} } : null;
+    const broken = { command: 'invalid_json', params: {} };
     if (end < 0) return broken;
 
     // Smart quotes and odd spaces are only rewritten when nothing else parses
@@ -1005,7 +1030,10 @@ RULES:
       try {
         const p = JSON.parse(candidate());
         const command = p && (p.command || p.tool || p.name || p.action);
-        if (typeof command === 'string') return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
+        if (typeof command !== 'string') continue;
+        // Text after the block means the AI is explaining or quoting it, not calling it
+        if (!CODE_BLOCK_CHROME.test(rest.slice(end + '###END_WB_TOOL###'.length))) return null;
+        return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
       } catch (_) {}
     }
     return broken;
@@ -1035,19 +1063,16 @@ RULES:
       showNotif('🚫 Cooldown rate limit masih aktif. Sisa ' + fmtRemain(rateLimitBlockedUntil - Date.now()) + '.', 'error');
       return false;
     }
-    let baseline = getLastAssistantText();
+    let baseline;
     let sentOk = false;
     for (let attempt = 0; attempt <= RATE_LIMIT_BACKOFF.length; attempt++) {
       if (attempt > 0) {
         await waitWithCountdown(RATE_LIMIT_BACKOFF[attempt - 1], 'Rate limit terdeteksi');
       }
-      baseline = getLastAssistantText();
+      baseline = snapshot();
       if (!await typeAndSend(text)) {
-        if (attempt < RATE_LIMIT_BACKOFF.length) {
-          showNotif('⚠️ Kirim gagal, coba lagi setelah jeda...', 'info');
-          continue;
-        }
-        showNotif('❌ Send failed', 'error');
+        if (detectRateLimit()) continue;
+        showNotif('❌ Gagal mengirim pesan ke chat', 'error');
         return false;
       }
       await sleepA(1500);
@@ -1082,25 +1107,40 @@ RULES:
     const tc = parse(resp);
     if (!tc) {
       log('Final answer (no tool call)');
-      revealFinalResponse();
+      showFinalAnswer(resp);
       addActivityLog('info', '🎉 Selesai', 'AI telah menyelesaikan respon');
       showStatus('idle', 'WebBridge: Selesai');
       return true;
     }
 
+    return runAndReport(tc, depth + 1);
+  }
+
+  function showFinalAnswer(resp) {
+    // A complete block that was not run must not fail silently
+    if (/###WB_TOOL###[\s`]*\{[\s\S]*###END_WB_TOOL###/.test(resp)) showNotif('ℹ️ Blok tool tidak dijalankan: ada teks setelahnya.');
+    revealFinalResponse();
+  }
+
+  const MAX_RESULT = 50000; // a bigger message freezes the tab or is refused by the site
+  const cap = s => s.length <= MAX_RESULT ? s
+    : `${s.slice(0, MAX_RESULT)}\n[TRUNCATED: ${s.length - MAX_RESULT} more characters. Ask for a smaller part, e.g. read_file with offset and limit.]`;
+
+  // Runs one tool call and sends its outcome back to the AI
+  async function runAndReport(tc, depth) {
     log(`→ Tool: ${tc.command}`, tc.params);
     const targetPath = tc.params?.path || tc.params?.file || '';
     addActivityLog('running', `⚙️ ${tc.command}`, targetPath);
     showStatus('running', `${tc.command} ${targetPath}`.trim());
 
-    let rt;
+    let report;
     try {
       const r = await runTool(tc.command, tc.params);
       addActivityLog('success', `✅ ${tc.command}`, targetPath ? `${targetPath} sukses` : 'Sukses');
       showStatus('running', `Lanjut: ${tc.command} sukses...`);
-      rt = `${TP} "${tc.command}":\n${fmt(r)}\n\n[SYSTEM: Tool execution succeeded. If more files need to be created/modified, proceed immediately to the next tool call (e.g. create_file or write_file). Do NOT stop or present code in chat without saving it to disk.]`;
+      report = `${TP} "${tc.command}":\n${cap(fmt(r))}\n\n[SYSTEM: Tool execution succeeded. If more files need to be created/modified, proceed immediately to the next tool call (e.g. create_file or write_file). Do NOT stop or present code in chat without saving it to disk.]`;
     } catch (e) {
-      if (isAbort(e)) throw e;
+      if (isAbort(e)) return false;
       if (isContextInvalidatedError(e)) {
         log('Extension context invalidated. Halting agent.');
         showReloadPrompt();
@@ -1109,12 +1149,13 @@ RULES:
         updateFAB();
         return false;
       }
-      addActivityLog('error', `❌ ${tc.command}`, typeof e === 'string' ? e : (e.message || 'Gagal'));
+      const why = typeof e === 'string' ? e : e.message || JSON.stringify(e);
+      addActivityLog('error', `❌ ${tc.command}`, why);
       showStatus('error', `${tc.command} gagal`);
-      rt = `${TP} ERROR "${tc.command}": ${typeof e === 'string' ? e : e.message || JSON.stringify(e)}`;
+      report = `${TP} ERROR "${tc.command}": ${cap(why)}`;
     }
 
-    return await sendAndProcess(rt, depth + 1);
+    return sendAndProcess(report, depth);
   }
 
   function fmt(r) {
@@ -1131,7 +1172,8 @@ RULES:
       return `${info}\n\`\`\`\n${r.content}\n\`\`\``;
     }
     if (r.tree) return fmtTree(r.tree, '') || '(empty)';
-    if (r.matches) return r.matches.map(m => m.matches ? `${m.path}:\n${m.matches.map(l => `  L${l.line}: ${l.text}`).join('\n')}` : m.path).join('\n') || '(none)';
+    if (r.matches) return (r.matches.map(m => m.matches ? `${m.path}:\n${m.matches.map(l => `  L${l.line}: ${l.text}`).join('\n')}` : m.path).join('\n') || '(none)')
+      + (r.truncated ? '\n[NOTE: there may be more results. Narrow the path or pattern.]' : '');
     return JSON.stringify(r, null, 2);
   }
   function fmtTree(items, ind) {
@@ -1157,8 +1199,8 @@ RULES:
       }
       if (agentRunning || stopping) return;
       const c = totalMsgCount();
-      const assistantText = getLastAssistantText();
-      const responseChanged = assistantText && assistantText !== previousAssistantText;
+      const now = snapshot();
+      const responseChanged = isNewReply(now, previousReply);
 
       // Detect New Chat (message count dropped)
       if (c < lastMsgCount) {
@@ -1180,7 +1222,7 @@ RULES:
       
       if (!sessionStarted) {
         lastMsgCount = c;
-        previousAssistantText = assistantText; // whatever is on screen is history, never a command
+        previousReply = now; // whatever is on screen is history, never a command
         return;
       }
 
@@ -1189,7 +1231,7 @@ RULES:
 
       setRunning(true);
       updateFAB();
-      const baseline = previousAssistantText;
+      const baseline = previousReply;
       const seen = userSends;
       const gotResponse = await waitForNew(baseline);
       if (!gotResponse) {
@@ -1202,40 +1244,15 @@ RULES:
 
       const response = getLastAssistantText();
       const tc = parse(response);
-      if (tc) {
-        log(`Watch: tool call ${tc.command}`);
-        const targetPath = tc.params?.path || tc.params?.file || '';
-        addActivityLog('running', `⚙️ ${tc.command}`, targetPath);
-        showStatus('running', `${tc.command} ${targetPath}`.trim());
-        try {
-          const result = await runTool(tc.command, tc.params);
-          addActivityLog('success', `✅ ${tc.command}`, targetPath ? `${targetPath} sukses` : 'Sukses');
-          showStatus('running', `Lanjut: ${tc.command} sukses...`);
-          await sendAndProcess(`${TP} "${tc.command}":\n${fmt(result)}\n\n[SYSTEM: Tool execution succeeded. If more files need to be created/modified, proceed immediately to the next tool call (e.g. create_file or write_file). Do NOT stop or present code in chat without saving it to disk.]`);
-        } catch (e) {
-          if (isContextInvalidatedError(e)) {
-            showReloadPrompt();
-            setRunning(false);
-            sessionStarted = false;
-            updateFAB();
-            return;
-          }
-          if (!isAbort(e)) {
-            addActivityLog('error', `❌ ${tc.command}`, typeof e === 'string' ? e : (e.message || 'Gagal'));
-            showStatus('error', `${tc.command} gagal`);
-            await sendAndProcess(`${TP} ERROR "${tc.command}": ${e.message || e}`);
-          }
-        }
-      } else {
-        revealFinalResponse();
-      }
+      if (tc) await runAndReport(tc, 0);
+      else showFinalAnswer(response);
       setRunning(false);
       updateFAB();
       checkNav();
       lastMsgCount = totalMsgCount();
-      previousAssistantText = getLastAssistantText();
+      previousReply = snapshot();
       // The reply has been handled, unless the user sent something new in the meantime
-      if (previousAssistantText !== baseline && userSends === seen) awaiting = freshChat = false;
+      if (isNewReply(previousReply, baseline) && userSends === seen) awaiting = freshChat = false;
       revealFinalResponse();
     }, 250);
   }
@@ -1353,6 +1370,11 @@ RULES:
         if (agentRunning) stopAgent();
         endSession();
         showNotif('⚪ WebBridge mati di chat ini.');
+      } else if (!bridgeConnected || (!workspace && !unrestricted)) {
+        getStatus(); // wakes the service worker, which reconnects
+        showNotif(bridgeConnected
+          ? '⚠️ Belum ada workspace. Set lewat popup WebBridge, lalu klik 🔗 lagi.'
+          : '⚠️ Bridge belum tersambung. Jalankan server, tempel Server URL di popup, klik Reconnect, lalu klik 🔗 lagi.', 'error');
       } else {
         enabled = true;
         updateFAB();
@@ -1382,19 +1404,14 @@ RULES:
 
       if (sessionStarted || agentRunning) return;
       if (!bridgeConnected || (!workspace && !unrestricted)) return;
-      if (text.includes('[SYSTEM: WebBridge') || text.includes('###WB_TOOL###') || text.includes(TP)) return;
+      if (text.includes('[ENVIRONMENT NOTICE') || text.includes('###WB_TOOL###') || text.includes(TP)) return;
 
       freshChat = getAssistantMsgs().length === 0;
       injecting = true;
       sessionStarted = true;
       updateFAB();
 
-      const wsPath = workspace || 'C:\\';
-      const globalNotice = unrestricted
-        ? 'GLOBAL ACCESS MODE ACTIVE: You have full live execution access across all drives (C:, D:, E:, etc.) using absolute paths.'
-        : `WORKSPACE SANDBOX ACTIVE: Only files within ${wsPath} can be accessed.`;
-
-      const injectedPrompt = `${text}\n\n[SYSTEM: WebBridge File Connector Active]\n${globalNotice}\n${sysPrompt()}`;
+      const injectedPrompt = `${text}\n\n${sysPrompt()}`;
 
       if (!isCE) {
         const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
@@ -1415,10 +1432,10 @@ RULES:
           input.dispatchEvent(evt);
         } catch (_) {}
 
-        if (!input.textContent.includes('[SYSTEM: WebBridge')) {
+        if (!input.textContent.includes('[ENVIRONMENT NOTICE')) {
           try { document.execCommand('insertText', false, injectedPrompt); } catch (_) {}
         }
-        if (!input.textContent.includes('[SYSTEM: WebBridge')) {
+        if (!input.textContent.includes('[ENVIRONMENT NOTICE')) {
           input.innerHTML = '<p>' + escHtml(injectedPrompt).replace(/\n/g, '<br>') + '</p>';
         }
         input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: injectedPrompt }));
@@ -1494,7 +1511,7 @@ RULES:
     addActivityLog('info', 'WebBridge dimulai', unrestricted ? 'Mode Akses Menyeluruh (Global) AKTIF' : (workspace ? `Workspace: ${workspace}` : 'Menunggu koneksi'));
 
     // Treat whatever is already on screen as handled
-    previousAssistantText = getLastAssistantText();
+    previousReply = snapshot();
     watch();
     setupUserSendInterceptor();
   }

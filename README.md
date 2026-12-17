@@ -25,12 +25,15 @@ npm start
 
 Atau double-click `server/start.bat` (Windows).
 
+Server menampilkan **Server URL** berisi token, misalnya `ws://127.0.0.1:9800/?token=…`. Token disimpan di `~/.webbridge-token` (hapus file itu lalu restart untuk menggantinya).
+
 ### 2. Install Extension
 
 1. Buka `chrome://extensions`
 2. Aktifkan "Developer mode"
 3. Klik "Load unpacked"
 4. Pilih folder `extension/`
+5. Buka popup WebBridge, tempel Server URL dari jendela server, klik **Reconnect** (cukup sekali)
 
 ### 3. Sync Workspace VS Code (Windows)
 
@@ -47,7 +50,9 @@ Bisa diganti kapan saja lewat popup WebBridge → Set Workspace. Bridge membatas
 - Buka Claude, Qwen, atau DeepSeek
 - Klik tombol 🔗 (kanan bawah) untuk mengaktifkan WebBridge **di chat itu**; klik lagi untuk mematikan. Setelah pindah chat atau reload, klik lagi
 - Chat seperti biasa: minta AI membaca, menulis, mengedit, atau mencari file di workspace kamu
-- WebBridge mengeksekusi tool file secara otomatis. `run_command`, `open_app`, `close_app`, dan hapus file/folder selalu minta persetujuan lewat dialog; dengan Global Access, tulis/pindah/salin juga
+- WebBridge mengeksekusi tool file secara otomatis. `run_command`, `open_app`, `close_app`, dan hapus file/folder selalu minta persetujuan lewat dialog; begitu juga menulis `package.json` dan isi `.husky/` atau `.vscode/` (bisa dijalankan alat lain); dengan Global Access, semua tulis/pindah/salin
+- Jika kolom chat berisi ketikan Anda, agent menunggu. Kalau ketikan itu Anda kirim, hasil tool yang tertunda dibuang
+- `timeout` pada `run_command` dalam milidetik, angka di bawah 1000 dianggap detik (maksimal 120 detik). Program yang ditinggalkan berjalan di latar tidak ikut dihentikan tombol Stop
 
 ## Fitur
 
@@ -59,7 +64,7 @@ Bisa diganti kapan saja lewat popup WebBridge → Set Workspace. Bridge membatas
 | Delete file & directory | ✅ |
 | Create directory | ✅ |
 | Move / Copy file | ✅ |
-| Search files (glob + content regex) | ✅ |
+| Search files (glob + teks di dalam file) | ✅ |
 | File info & tree listing | ✅ |
 | Automated Agent tool execution | ✅ |
 | Workspace sandbox & security | ✅ |
@@ -74,7 +79,10 @@ Bisa diganti kapan saja lewat popup WebBridge → Set Workspace. Bridge membatas
 - Path traversal dilindungi (tidak bisa akses file di luar workspace)
 - Proteksi symlink/junction dan proteksi workspace root
 - Hapus folder berisi butuh `recursive: true`
-- WebSocket hanya menerima extension ini (ID dikunci lewat `key` di `manifest.json`) dan program lokal tanpa header `Origin`
+- Setiap sambungan wajib membawa token; dari browser hanya extension ini yang diterima (ID dikunci lewat `key` di `manifest.json`)
+- Folder `.git`, folder `server/` dan `extension/` milik bridge ini tidak bisa diubah lewat tool file, juga saat Global Access
+- Global Access hanya berlaku sampai server dimatikan
+- Hasil tool di atas 50.000 karakter dipotong sebelum dikirim ke chat
 - Max file size 10MB
 - Max WebSocket payload 128MB
 
@@ -92,8 +100,9 @@ Tool file yang sudah terkirim ke server (mis. `write_file`) berjalan sangat cepa
 ## Test
 
 ```bash
-cd server && npm install && cd ..
-node --test test/content.test.js test/server.test.js test/background.test.js
+cd server
+npm install
+npm test
 ```
 
 ## Supported AI Sites

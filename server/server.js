@@ -1,5 +1,7 @@
 const { WebSocketServer } = require('ws');
 const fs = require('fs');
+const os = require('os');
+const crypto = require('crypto');
 const path = require('path');
 const { fileURLToPath } = require('url');
 const { exec, spawn } = require('child_process');
@@ -7,6 +9,7 @@ const { exec, spawn } = require('child_process');
 const PORT = parseInt(process.env.WTL_PORT || '9800');
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
 const MAX_DEPTH = 5;
+const SEARCH_DEPTH = 20; // node_modules and the like are skipped, so this is deep enough for real trees
 const VERSION = '1.1.0';
 
 // ── Error Kustom ──
@@ -25,8 +28,23 @@ const EXTENSION_ORIGIN = 'chrome-extension://edfdaebedkbnkhkogkggfhkfmcjimmbg';
 const WORKSPACE_FILE = path.join(__dirname, 'workspace.json');
 const IGNORE = new Set([
   'node_modules', '.git', '__pycache__', '.venv', 'dist', 'build',
-  '.next', '.cache', '.DS_Store', 'Thumbs.db'
+  '.next', '.cache', '.DS_Store', 'Thumbs.db', '.webbridge-token'
 ]);
+
+// Every client must send this. It lives in the user's home folder, which other accounts cannot read.
+const TOKEN_FILE = path.join(os.homedir(), '.webbridge-token');
+function loadToken() {
+  try {
+    const saved = fs.readFileSync(TOKEN_FILE, 'utf-8').trim();
+    if (saved.length >= 32) return saved;
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  const fresh = crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(TOKEN_FILE, fresh, { mode: 0o600 });
+  return fresh;
+}
+const TOKEN = loadToken();
 
 let workspace = null;
 let unrestricted = process.argv.includes('--unrestricted') || process.env.WTL_UNRESTRICTED === 'true';
@@ -81,13 +99,10 @@ function cleanPathStr(p) {
 function initWorkspace() {
   try {
     const saved = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf-8'));
-    if (saved.unrestricted !== undefined && !process.argv.includes('--unrestricted')) {
-      unrestricted = Boolean(saved.unrestricted);
-    }
     const savedPath = cleanPathStr(saved.path);
     if (!cliWorkspace && savedPath && fs.existsSync(savedPath) && fs.statSync(savedPath).isDirectory()) {
       workspace = fs.realpathSync(savedPath);
-      console.log(`[bridge] Workspace (saved): ${workspace} (Global Access: ${unrestricted ? 'ON' : 'OFF'})`);
+      console.log(`[bridge] Workspace (saved): ${workspace}`);
       return;
     }
   } catch (_) {}
@@ -113,6 +128,20 @@ function initWorkspace() {
 initWorkspace();
 
 // ── Keamanan Path ──
+// Real location of a path, also when its last parts do not exist yet
+function canonical(p) {
+  let probe = path.resolve(p);
+  const tail = [];
+  while (!fs.existsSync(probe) && path.dirname(probe) !== probe) {
+    tail.unshift(path.basename(probe));
+    probe = path.dirname(probe);
+  }
+  try { probe = fs.realpathSync.native(probe); } catch (_) {}
+  return path.join(probe, ...tail);
+}
+// Windows treats ".git.", ".git " and ".git::$DATA" as ".git"
+const plainName = s => s.split(':')[0].replace(/[. ]+$/, '').toLowerCase();
+
 function isPathInside(parent, child) {
   const p = path.resolve(parent);
   const c = path.resolve(child);
@@ -134,6 +163,10 @@ function safePath(p) {
 
   if (isBlacklisted(resolved)) {
     throw new BridgeError(`Access denied to protected system path: ${p}`, 'PROTECTED_SYSTEM_PATH');
+  }
+
+  if (plainName(path.basename(canonical(resolved))) === '.webbridge-token') {
+    throw new BridgeError(`The bridge token cannot be accessed: ${p}`, 'PROTECTED_PATH');
   }
 
   if (unrestricted) {
@@ -179,6 +212,19 @@ function resolveIn(p) {
   return safePath(path.resolve(workspace || '', norm));
 }
 
+// Writing here would change what runs later without the run_command approval:
+// git data (hooks, config) and the bridge's own server and extension.
+const BRIDGE_DIRS = [__dirname, path.join(__dirname, '..', 'extension')].map(canonical);
+function writePath(p, moving = false) {
+  const resolved = resolveIn(p);
+  const real = canonical(resolved);
+  const inGit = real.split(path.sep).some(s => plainName(s) === '.git');
+  // moving a parent of the bridge away would take it out of protection
+  const inBridge = BRIDGE_DIRS.some(d => isPathInside(d, real) || (moving && isPathInside(real, d)));
+  if (inGit || inBridge) throw new BridgeError(`Protected from changes (git data or the bridge itself): ${p}`, 'PROTECTED_PATH');
+  return resolved;
+}
+
 function rel(p) {
   if (workspace && isPathInside(workspace, p)) {
     return path.relative(workspace, p).replace(/\\/g, '/') || '.';
@@ -197,9 +243,25 @@ function readText(p) {
   return fs.readFileSync(p, 'utf-8');
 }
 
+// Editing rewrites the whole file, so bytes that are not UTF-8 would be destroyed
+function readForEdit(p) {
+  const text = readText(p);
+  if (!Buffer.from(text, 'utf-8').equals(fs.readFileSync(p))) {
+    throw new BridgeError(`Not a UTF-8 file, editing would damage it: ${p}`, 'NOT_UTF8');
+  }
+  return text;
+}
+
 function treeTo(dirPath, depth, maxDepth) {
   const out = [];
-  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch (e) {
+    if (depth === 0) throw e;
+    return []; // one folder we may not open must not fail the whole tree
+  }
+  for (const entry of entries) {
     if (IGNORE.has(entry.name)) continue;
     const full = path.join(dirPath, entry.name);
     const item = { name: entry.name, path: rel(full), type: entry.isDirectory() ? 'directory' : 'file' };
@@ -210,6 +272,9 @@ function treeTo(dirPath, depth, maxDepth) {
 }
 
 function matchGlob(pattern, name, relPath) {
+  // {a,b} means either
+  const brace = /\{([^{}]*,[^{}]*)\}/.exec(pattern || '');
+  if (brace) return brace[1].split(',').some(alt => matchGlob(pattern.slice(0, brace.index) + alt + pattern.slice(brace.index + brace[0].length), name, relPath));
   const normPat = (pattern || '*').replace(/\\/g, '/');
   // Simple basename pattern (e.g. *.js, README.md, *.bat)
   const cleanBasename = normPat.replace(/^(\*\*\/)+/, '');
@@ -224,22 +289,17 @@ function matchGlob(pattern, name, relPath) {
 }
 
 function searchFiles(dirPath, pattern, contentPattern, depth = 0, matches = []) {
-  if (depth > MAX_DEPTH) return matches;
-  if (matches.length >= 200) return matches;
+  if (depth > SEARCH_DEPTH || matches.length >= 200) {
+    matches.cut = true; // there may be more that was not looked at
+    return matches;
+  }
   let entries;
   try {
     entries = fs.readdirSync(dirPath, { withFileTypes: true });
   } catch (_) {
     return matches;
   }
-  let contentRegex = null;
-  if (contentPattern) {
-    try {
-      contentRegex = new RegExp(contentPattern, 'i');
-    } catch (err) {
-      throw new BridgeError(`Invalid content pattern: ${err.message}`, 'INVALID_PATTERN');
-    }
-  }
+  const contentRegex = contentPattern ? new RegExp(contentPattern, 'i') : null;
 
   for (const entry of entries) {
     if (IGNORE.has(entry.name)) continue;
@@ -251,6 +311,7 @@ function searchFiles(dirPath, pattern, contentPattern, depth = 0, matches = []) 
       if (matchGlob(pattern, entry.name, relPath)) {
         if (contentRegex) {
           try {
+            if (fs.statSync(fullPath).size > MAX_FILE_SIZE) continue;
             const content = fs.readFileSync(fullPath, 'utf-8');
             if (contentRegex.test(content)) {
               const lines = content.split('\n');
@@ -266,7 +327,10 @@ function searchFiles(dirPath, pattern, contentPattern, depth = 0, matches = []) 
         }
       }
     }
-    if (matches.length >= 200) break;
+    if (matches.length >= 200) {
+      matches.cut = true;
+      break;
+    }
   }
   return matches;
 }
@@ -300,72 +364,39 @@ function cleanLineNumberPrefix(text) {
 function replaceText(content, oldText, newText, replaceAll = false) {
   if (!oldText) throw new BridgeError('old_text is required and cannot be empty', 'INVALID_PARAM');
 
-  // 1. Direct exact match
-  let count = content.split(oldText).length - 1;
-  if (count === 1 || (count > 1 && replaceAll)) {
-    return {
-      content: content.split(oldText).join(newText),
-      count
-    };
-  }
+  // Both texts take the file's line endings
+  const eol = content.includes('\r\n') ? '\r\n' : '\n';
+  const toEol = s => String(s).replace(/\r\n/g, '\n').replace(/\n/g, eol);
+  const next = toEol(newText ?? '');
+  const ambiguous = () => new BridgeError('old_text found multiple times, must be unique (or pass replace_all)', 'AMBIGUOUS');
 
-  // 2. Strip line numbers if AI copied lines with line numbers
-  const cleanedOld = cleanLineNumberPrefix(oldText);
-  if (cleanedOld !== oldText) {
-    count = content.split(cleanedOld).length - 1;
-    if (count === 1 || (count > 1 && replaceAll)) {
-      return {
-        content: content.split(cleanedOld).join(newText),
-        count
-      };
+  // The AI may have copied "12: " prefixes along with the lines
+  const stripped = cleanLineNumberPrefix(oldText);
+  for (const candidate of stripped === oldText || !stripped.trim() ? [oldText] : [oldText, stripped]) {
+    // 1. Exact match, only for the text as given: a stripped one would hit parts of words
+    const parts = candidate === oldText ? content.split(toEol(candidate)) : [content];
+    if (parts.length > 1) {
+      if (parts.length > 2 && !replaceAll) throw ambiguous();
+      return { content: parts.join(next), count: parts.length - 1 };
     }
-  }
 
-  // 3. Line ending normalization (Windows CRLF \r\n vs LF \n)
-  const origEol = content.includes('\r\n') ? '\r\n' : '\n';
-  const normContent = content.replace(/\r\n/g, '\n');
-  const targetOld = cleanedOld !== oldText ? cleanedOld : oldText;
-  const normOld = targetOld.replace(/\r\n/g, '\n');
-  const normNew = (newText || '').replace(/\r\n/g, '\n');
-
-  count = normContent.split(normOld).length - 1;
-  if (count === 1 || (count > 1 && replaceAll)) {
-    const replaced = normContent.split(normOld).join(normNew);
-    return {
-      content: origEol === '\r\n' ? replaced.replace(/\n/g, '\r\n') : replaced,
-      count
-    };
-  }
-
-  // 4. Trailing whitespace tolerance per line
-  const stripTrailing = s => s.split('\n').map(l => l.trimEnd()).join('\n');
-  const strippedContent = stripTrailing(normContent);
-  const strippedOld = stripTrailing(normOld);
-  const strippedCount = strippedContent.split(strippedOld).length - 1;
-
-  if (strippedCount === 1 || (strippedCount > 1 && replaceAll)) {
-    const lines = normContent.split('\n');
-    const oldLines = normOld.split('\n').map(l => l.trimEnd());
-    const newLines = normNew.split('\n');
-    let replacedCount = 0;
+    // 2. Whole lines, ignoring trailing whitespace (which includes the \r of a mixed file)
+    const lines = content.split('\n');
+    const oldLines = candidate.replace(/\r\n/g, '\n').split('\n').map(l => l.trimEnd());
+    const starts = [];
     for (let i = 0; i <= lines.length - oldLines.length; i++) {
       if (!oldLines.every((l, j) => lines[i + j].trimEnd() === l)) continue;
-      lines.splice(i, oldLines.length, ...newLines);
-      replacedCount++;
-      if (!replaceAll) break;
-      i += newLines.length - 1;
+      starts.push(i);
+      i += oldLines.length - 1;
     }
-    if (replacedCount) {
-      const replaced = lines.join('\n');
-      return {
-        content: origEol === '\r\n' ? replaced.replace(/\n/g, '\r\n') : replaced,
-        count: replacedCount
-      };
+    if (starts.length > 1 && !replaceAll) throw ambiguous();
+    if (starts.length) {
+      for (const i of starts.slice().reverse()) {
+        const cr = lines[i + oldLines.length - 1].endsWith('\r') ? '\r' : '';
+        lines.splice(i, oldLines.length, ...next.split(eol).map(l => l + cr));
+      }
+      return { content: lines.join('\n'), count: starts.length };
     }
-  }
-
-  if (count > 1 || strippedCount > 1) {
-    throw new BridgeError(`old_text found multiple times, must be unique (or pass replace_all)`, 'AMBIGUOUS');
   }
 
   throw new BridgeError('old_text not found in file', 'NOT_FOUND');
@@ -401,12 +432,6 @@ function killProcessTree(child) {
   }
 }
 
-function saveWorkspaceState(extra) {
-  let saved = {};
-  try { saved = JSON.parse(fs.readFileSync(WORKSPACE_FILE, 'utf-8')); } catch (_) {}
-  fs.writeFileSync(WORKSPACE_FILE, JSON.stringify({ ...saved, ...extra }, null, 2));
-}
-
 const handlers = {
   ping: (payload, id) => ({ id, type: 'result', payload: { pong: true, time: Date.now() } }),
 
@@ -417,7 +442,6 @@ const handlers = {
 
   set_unrestricted: (payload, id) => {
     unrestricted = Boolean(payload.enabled ?? payload.unrestricted ?? true);
-    try { saveWorkspaceState({ unrestricted }); } catch (_) {}
     console.log(`[bridge] Global Access (Unrestricted): ${unrestricted ? 'ENABLED' : 'DISABLED'}`);
     return { id, type: 'result', payload: { unrestricted, set: true } };
   },
@@ -429,20 +453,8 @@ const handlers = {
       throw new BridgeError(`Not a valid directory: ${payload.path}`, 'INVALID_PATH');
     }
     workspace = fs.realpathSync(p);
-    saveWorkspaceState({ path: workspace, updated: new Date().toISOString(), source: undefined });
+    fs.writeFileSync(WORKSPACE_FILE, JSON.stringify({ path: workspace, updated: new Date().toISOString() }, null, 2));
     console.log(`[workspace] Set to: ${workspace}`);
-    return { id, type: 'result', payload: { workspace, set: true } };
-  },
-
-  vscode_workspace: (payload, id) => {
-    const raw = cleanPathStr(payload.path);
-    const p = path.resolve(raw);
-    if (!fs.existsSync(p) || !fs.statSync(p).isDirectory()) {
-      throw new BridgeError(`Not a valid VS Code workspace: ${payload.path}`, 'INVALID_PATH');
-    }
-    workspace = fs.realpathSync(p);
-    saveWorkspaceState({ path: workspace, updated: new Date().toISOString(), source: 'vscode' });
-    console.log(`[workspace] VS Code active folder: ${workspace}`);
     return { id, type: 'result', payload: { workspace, set: true } };
   },
 
@@ -523,7 +535,7 @@ const handlers = {
   write_file: (payload, id) => {
     const filePath = getPath(payload);
     if (!filePath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const p = resolveIn(filePath);
+    const p = writePath(filePath);
     if (isWorkspaceRoot(p)) {
       throw new BridgeError('Cannot write to workspace root as a file', 'INVALID_PATH');
     }
@@ -536,7 +548,7 @@ const handlers = {
   create_file: (payload, id) => {
     const filePath = getPath(payload);
     if (!filePath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const p = resolveIn(filePath);
+    const p = writePath(filePath);
     if (isWorkspaceRoot(p)) {
       throw new BridgeError('Cannot create workspace root as a file', 'INVALID_PATH');
     }
@@ -552,14 +564,14 @@ const handlers = {
   edit_file: (payload, id) => {
     const filePath = getPath(payload);
     if (!filePath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const p = resolveIn(filePath);
+    const p = writePath(filePath);
     const oldText = payload.old_text ?? payload.oldText ?? payload.find ?? payload.search ?? payload.search_text ?? payload.searchText;
     if (!oldText) {
       throw new BridgeError('old_text is required and cannot be empty', 'INVALID_PARAM');
     }
     const newText = pickNewText(payload);
     const replaceAll = Boolean(payload.replace_all || payload.replaceAll);
-    let content = fs.readFileSync(p, 'utf-8');
+    const content = readForEdit(p);
     const res = replaceText(content, oldText, newText, replaceAll);
     fs.writeFileSync(p, res.content, 'utf-8');
     return { id, type: 'result', payload: { path: filePath, edited: true, replaced: res.count } };
@@ -568,8 +580,8 @@ const handlers = {
   apply_patch: (payload, id) => {
     const filePath = getPath(payload);
     if (!filePath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const p = resolveIn(filePath);
-    let content = readText(p);
+    const p = writePath(filePath);
+    let content = readForEdit(p);
     const edits = Array.isArray(payload.edits) ? payload.edits : [];
     if (edits.length === 0) {
       throw new BridgeError('edits array is required and cannot be empty', 'INVALID_PARAM');
@@ -589,7 +601,7 @@ const handlers = {
   create_dir: (payload, id) => {
     const dirPath = payload.path || payload.dir || payload.directory || payload.folder;
     if (!dirPath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const p = resolveIn(dirPath);
+    const p = writePath(dirPath);
     fs.mkdirSync(p, { recursive: true });
     return { id, type: 'result', payload: { path: dirPath, created: true } };
   },
@@ -599,7 +611,7 @@ const handlers = {
   delete_file: (payload, id) => {
     const filePath = getPath(payload);
     if (!filePath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const p = resolveIn(filePath);
+    const p = writePath(filePath, true); // deleting a folder above the bridge takes the bridge with it
     if (isWorkspaceRoot(p)) {
       throw new BridgeError('Cannot delete workspace root', 'FORBIDDEN');
     }
@@ -652,11 +664,11 @@ const handlers = {
     const srcPath = payload.source || payload.src || payload.from;
     const dstPath = payload.destination || payload.dst || payload.to;
     if (!srcPath || !dstPath) throw new BridgeError('source and destination are required', 'INVALID_PARAM');
-    const src = resolveIn(srcPath);
+    const src = writePath(srcPath, true);
     if (isWorkspaceRoot(src)) {
       throw new BridgeError('Cannot move workspace root', 'FORBIDDEN');
     }
-    const dst = resolveIn(dstPath);
+    const dst = writePath(dstPath);
     if (isWorkspaceRoot(dst)) {
       throw new BridgeError('Cannot overwrite workspace root', 'FORBIDDEN');
     }
@@ -674,7 +686,7 @@ const handlers = {
     if (isWorkspaceRoot(src)) {
       throw new BridgeError('Cannot copy workspace root', 'FORBIDDEN');
     }
-    const dst = resolveIn(dstPath);
+    const dst = writePath(dstPath);
     if (isWorkspaceRoot(dst)) {
       throw new BridgeError('Cannot overwrite workspace root', 'FORBIDDEN');
     }
@@ -694,17 +706,17 @@ const handlers = {
 
   find_files: (payload, id) => {
     const p = resolveIn(payload.path);
-    return { id, type: 'result', payload: { pattern: payload.pattern || '*', matches: searchFiles(p, payload.pattern || '*') } };
+    const matches = searchFiles(p, payload.pattern || '*');
+    return { id, type: 'result', payload: { pattern: payload.pattern || '*', matches, truncated: Boolean(matches.cut) } };
   },
 
   search_files: (payload, id) => {
     const p = payload.path ? resolveIn(payload.path) : safePath(workspace || process.cwd());
     const namePattern = payload.file_pattern || payload.pattern || '*';
-    const content = payload.query !== undefined
-      ? String(payload.query).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      : payload.content_pattern;
+    const text = payload.query ?? payload.content_pattern;
+    const content = text === undefined ? undefined : String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const matches = searchFiles(p, namePattern, content);
-    return { id, type: 'result', payload: { pattern: namePattern, matches } };
+    return { id, type: 'result', payload: { pattern: namePattern, matches, truncated: Boolean(matches.cut) } };
   },
 
   // ── Windows App & Process Interaction ──
@@ -712,9 +724,12 @@ const handlers = {
     const target = cleanPathStr(payload.app || payload.name || payload.target || payload.path || payload.command);
     if (!target) throw new BridgeError('app name, file path, or target is required', 'INVALID_PARAM');
     rejectShellChars(target);
-    const child = spawn('cmd.exe', ['/c', 'start', '', target], { detached: true, stdio: 'ignore' });
-    child.unref();
-    return { id, type: 'result', payload: { launched: true, target } };
+    return new Promise((resolve, reject) => {
+      const child = spawn('cmd.exe', ['/c', 'start', '', target], { detached: true, stdio: 'ignore' });
+      // without a listener a failed start stops the whole server
+      child.on('error', e => reject(new BridgeError(`Could not open ${target}: ${e.message}`, 'SPAWN_FAILED')));
+      child.on('spawn', () => { child.unref(); resolve({ id, type: 'result', payload: { launched: true, target } }); });
+    });
   },
 
   close_app: (payload, id) => {
@@ -761,7 +776,9 @@ const handlers = {
     const cmd = payload.command || payload.cmd;
     if (!cmd) throw new BridgeError('command is required', 'INVALID_PARAM');
     const cwd = payload.cwd ? resolveIn(payload.cwd) : (workspace || process.cwd());
-    const timeout = Math.min(parseInt(payload.timeout) || 30000, 120000);
+    // The AI often means seconds. background.js reads it the same way.
+    const asked = Math.max(parseInt(payload.timeout) || 0, 0) || 30000;
+    const timeout = Math.min(asked < 1000 ? asked * 1000 : asked, 120000);
     return new Promise((resolve) => {
       // spawn (not exec): exec silently drops `detached`, and we need our own process
       // group on POSIX so that Stop can kill the whole tree (sh -> child -> grandchild).
@@ -774,9 +791,13 @@ const handlers = {
       });
       let stdout = '', stderr = '', timedOut = false, overflow = false, finished = false;
       const append = (cur, chunk) => {
+        if (finished) return cur; // a program left running keeps writing
         if (cur.length >= MAX_BUF) { overflow = true; killProcessTree(child); return cur; }
-        return cur + chunk.toString();
+        return cur + chunk;
       };
+      // decodes characters that are split between two chunks
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
       child.stdout.on('data', (c) => { stdout = append(stdout, c); });
       child.stderr.on('data', (c) => { stderr = append(stderr, c); });
       const timer = setTimeout(() => { timedOut = true; killProcessTree(child); }, timeout);
@@ -800,6 +821,8 @@ const handlers = {
       };
       child.on('error', (err) => { stderr += (stderr ? '\n' : '') + err.message; done(1); });
       child.on('close', (code) => done(code));
+      // A program the command left running holds the pipes open, so 'close' may not come
+      child.on('exit', (code) => setTimeout(() => done(code), 500));
       runningProcs.add(child);
     });
   },
@@ -823,21 +846,22 @@ const wss = new WebSocketServer({
   maxPayload: 128 * 1024 * 1024,
   verifyClient: (info, cb) => {
     const origin = info.origin || '';
-    // Browsers always send Origin, so only our extension gets in. No Origin means a local program,
-    // which already runs with the user's rights.
-    const ok = !origin || origin === EXTENSION_ORIGIN;
-    if (ok) {
-      cb(true);
-    } else {
-      console.log(`[bridge] Rejected WebSocket origin: ${origin}`);
-      cb(false, 403, 'Forbidden');
-    }
+    // Browsers always send Origin, so no other extension or web page gets in.
+    // The token stops other local programs and other users of this PC.
+    // not new URL(): a request for "//" would make it throw and stop the server
+    const given = Buffer.from(new URLSearchParams(info.req.url.split('?')[1]).get('token') || '');
+    const known = !origin || origin === EXTENSION_ORIGIN;
+    const ok = known && given.length === TOKEN.length && crypto.timingSafeEqual(given, Buffer.from(TOKEN));
+    if (!ok) console.log(`[bridge] Rejected connection from ${origin || 'a local program'}: ${known ? 'wrong or missing token' : 'unknown origin'}`);
+    cb(ok, 403, 'Forbidden');
   }
 });
 
 wss.on('listening', () => {
   console.log(`[bridge] WebBridge v${VERSION} listening on ws://127.0.0.1:${PORT}`);
   console.log(`[bridge] Workspace: ${workspace || '(not set)'}`);
+  if (unrestricted) console.log('[bridge] Global Access: ON (all drives)');
+  console.log(`[bridge] Server URL, paste it into the WebBridge popup: ws://127.0.0.1:${PORT}/?token=${TOKEN}`);
 });
 
 wss.on('connection', (ws, req) => {
