@@ -133,7 +133,13 @@
   const P = PROVIDERS[host] || PROVIDERS[window.location.hostname];
   if (!P) return;
 
-  let bridgeConnected = false, workspace = null, unrestricted = false, sessionStarted = false, agentRunning = false, tools = [];
+  let bridgeConnected = false, workspace = null, unrestricted = false, sessionStarted = false, agentRunning = false;
+  // Opt-in per chat. A tool runs only in answer to something this tab sent.
+  let enabled = false;          // the user clicked 🔗 in this chat
+  let awaiting = false;         // a message was sent and its reply has not been handled yet
+  let freshChat = false;        // first message of an empty chat: the site still changes the URL once
+  let userSends = 0;            // real sends by the user, not the agent's synthetic ones
+  let lastUrl = location.href;
   let lastMsgCount = 0;
   let previousAssistantText = '';
   let lastSendAt = 0;
@@ -143,7 +149,6 @@
   let activeWait = null;         // { label, until } of a blocking wait (throttle / rate-limit backoff)
   let countdownShown = false;
   let lastRenderKey = '';
-  let lastRunAborted = false;
   let stopping = false;
   const SEND_INTERVAL_MS = P.name === 'DeepSeek' ? 9000 : 2500;
   const RATE_LIMIT_BACKOFF = [45000, 120000];
@@ -156,7 +161,23 @@
   const newAbort = () => { const e = new Error('Dihentikan oleh user'); e.name = 'AbortRun'; return e; };
   const isAbort = e => !!e && e.name === 'AbortRun';
   const aborted = () => !!(runController && runController.signal.aborted);
-  function checkAbort() { if (aborted()) throw newAbort(); }
+  function checkAbort() { checkNav(); if (aborted()) throw newAbort(); }
+
+  // Forget the session. A running flow unwinds through its own AbortRun handling.
+  function endSession() {
+    enabled = sessionStarted = awaiting = freshChat = false;
+    if (runController) runController.abort();
+    updateFAB();
+  }
+
+  // Called by a timer and again right before anything is run or sent, so a chat switch is never missed
+  function checkNav() {
+    if (location.href === lastUrl) return;
+    lastUrl = location.href;
+    log('URL changed (SPA nav):', lastUrl);
+    if (freshChat) { freshChat = false; return; } // the new chat got its own URL
+    endSession();
+  }
 
   // sleep that rejects as soon as the user presses Stop
   function sleepA(ms) {
@@ -178,11 +199,36 @@
     updateFAB();
   }
 
-  // Tool call that is rejected immediately when the user presses Stop
+  // What the AI may call. Anything else (set_unrestricted, set_workspace, ...) is popup-only.
+  const READ_TOOLS = new Set(['list_files', 'list_tree', 'read_file', 'read_file_lines', 'read_files', 'search_files', 'find_files', 'get_file_info', 'list_apps']);
+  // Free inside the workspace; asked about when Global Access is on
+  const WRITE_TOOLS = new Set(['write_file', 'save_file', 'overwrite_file', 'create_file', 'new_file', 'touch', 'edit_file', 'modify_file', 'update_file', 'replace_file_content',
+    'apply_patch', 'patch', 'create_dir', 'create_directory', 'move_file', 'copy_file']);
+  const ASK_TOOLS = new Set(['run_command', 'open_app', 'close_app',
+    'delete_file', 'delete', 'remove', 'remove_file', 'unlink', 'rm', 'delete_dir', 'delete_directory', 'remove_dir', 'remove_directory', 'rmdir']);
+  const MAX_REVIEW = 1500; // browsers cut long dialogs, which would hide the end of a command
+
+  function refusal(cmd, params) {
+    if (cmd === 'invalid_json') return 'Blok tool rusak atau terpotong, tidak dijalankan. Kirim ulang JSON lengkap diakhiri ###END_WB_TOOL###. File besar: pecah jadi beberapa langkah.';
+    const write = WRITE_TOOLS.has(cmd);
+    if (READ_TOOLS.has(cmd) || (write && !unrestricted)) return null;
+    if (!write && !ASK_TOOLS.has(cmd)) return `Tool "${cmd}" tidak boleh dipanggil dari chat.`;
+    // For writes the question is where, so the file content is left out of the dialog
+    const shown = write ? Object.fromEntries(Object.entries(params).filter(([k]) => PATH_KEYS.includes(k) || k === 'name' || k === 'paths')) : params;
+    const detail = JSON.stringify(shown); // one line, so blank lines cannot push text out of view
+    if (detail.length > MAX_REVIEW) return 'Ditolak: terlalu panjang untuk ditinjau. Tulis ke file skrip, lalu jalankan.';
+    if (!window.confirm(`WebBridge: AI meminta "${cmd}"\n\n${detail}\n\nJalankan?`)) return 'Ditolak oleh user. Jangan ulangi; tanyakan dulu.';
+    return null;
+  }
+
+  // The only path from an AI reply to the bridge. Rejected immediately when the user presses Stop.
   function runTool(cmd, params = {}) {
+    checkNav();
     const signal = runController && runController.signal;
-    if (!signal) return callTool(cmd, params);
-    if (signal.aborted) return Promise.reject(newAbort());
+    if (!sessionStarted || !awaiting || !signal || signal.aborted) return Promise.reject(newAbort());
+    awaiting = freshChat = false; // one send, one tool run
+    const why = refusal(cmd, params);
+    if (why) return Promise.reject(new Error(why));
     return new Promise((ok, no) => {
       const onAbort = () => no(newAbort());
       signal.addEventListener('abort', onAbort, { once: true });
@@ -196,7 +242,7 @@
   async function stopAgent() {
     if (!agentRunning || stopping) return;
     stopping = true;
-    lastRunAborted = true;
+    awaiting = false;
     syncStopBtn();
     addActivityLog('info', '⏹ Dihentikan', 'Agent dihentikan oleh user');
     if (runController) runController.abort();              // 1) cancel waits + pending tool awaits
@@ -222,7 +268,6 @@
     previousAssistantText = getLastAssistantText();
     lastMsgCount = totalMsgCount();
     activeWait = null;
-    lastRunAborted = false;
     stopping = false;
     syncStopBtn();
     updateFAB();
@@ -361,14 +406,13 @@
   });
 
   // ── DOM helpers ──
+  function getAssistantEls() {
+    const all = [...document.querySelectorAll(P.assistantSelector)];
+    return P.name === 'DeepSeek' ? all.filter(el => !P.isUserMsg(el)) : all;
+  }
+
   function getAssistantMsgs() {
-    if (P.name === 'DeepSeek') {
-      return [...document.querySelectorAll('.ds-message')]
-        .filter(el => !P.isUserMsg(el))
-        .map(el => ({ el, text: P.getText(el) }));
-    }
-    return [...document.querySelectorAll(P.assistantSelector)]
-      .map(el => ({ el, text: P.getText(el) }));
+    return getAssistantEls().map(el => ({ el, text: P.getText(el) }));
   }
 
   function getUserMsgs() {
@@ -382,8 +426,8 @@
   }
 
   function getLastAssistantText() {
-    const msgs = getAssistantMsgs();
-    return msgs.length ? msgs[msgs.length - 1].text : '';
+    const els = getAssistantEls();
+    return els.length ? P.getText(els[els.length - 1]) : '';
   }
 
   function detectRateLimit() {
@@ -398,7 +442,7 @@
       if (!visible(el)) continue;
       if (hit(el.textContent)) return true;
     }
-    return hit(document.body ? document.body.innerText : '');
+    return false;
   }
 
   async function waitWithCountdown(totalMs, label) {
@@ -621,13 +665,6 @@
       return;
     }
 
-    if (text.includes('You are connected to WebBridge') || text.includes('WebBridge ready')) {
-      container.classList.add('wb-hidden-turn');
-      container.setAttribute('aria-hidden', 'true');
-      removeCard(container);
-      return;
-    }
-
     container.classList.remove('wb-hidden-turn');
     container.removeAttribute('aria-hidden');
     removeCard(container);
@@ -635,7 +672,7 @@
 
   // ── Scan & decorate ──
   // We use ONLY setInterval, NO MutationObserver, to avoid infinite loops.
-  let scanning = false;
+  let scanning = false, scans = 0;
   function scanMessages() {
     if (scanning) return;
     scanning = true;
@@ -649,12 +686,14 @@
         processMessageElement(container, m.text);
       }
 
+      // Fallback for turns the selectors miss. It reads the whole page, so only every 2 s.
+      if (scans++ % 4) { scanning = false; return; }
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       const candidates = new Set();
       let node;
       while ((node = walker.nextNode())) {
         const value = node.nodeValue || '';
-        if (!value.includes('###WB_TOOL###') && !value.includes(TP) && !value.includes('You are connected to WebBridge') && !value.includes('WebBridge ready') && !value.includes('[ENVIRONMENT NOTICE') && !value.includes('[SYSTEM: WebBridge')) continue;
+        if (!value.includes('###WB_TOOL###') && !value.includes(TP) && !value.includes('[ENVIRONMENT NOTICE') && !value.includes('[SYSTEM: WebBridge')) continue;
         const turn = node.parentElement?.closest('article, [data-testid*="conversation-turn"], [data-message-author-role], [data-testid*="message"], .ds-message, model-response, user-query, [class*="message"]');
         if (turn && !turn.closest('.wb-card') && !turn.closest('#wb-fab')) candidates.add(turn);
       }
@@ -668,7 +707,7 @@
   function revealFinalResponse() {
     const msgs = getAssistantMsgs();
     const latest = msgs[msgs.length - 1];
-    if (latest && !latest.text.includes('###WB_TOOL###') && !latest.text.includes('WebBridge ready') && !latest.text.includes(TP)) {
+    if (latest && !latest.text.includes('###WB_TOOL###') && !latest.text.includes(TP)) {
       const container = P.getTurnContainer(latest.el);
       container.classList.remove('wb-hidden-turn');
       container.removeAttribute('aria-hidden');
@@ -861,7 +900,7 @@
   }
 
   // ── System Prompt ──
-  function sysPrompt(catalogue, inlineMode = false) {
+  function sysPrompt() {
     const wsPath = workspace || 'Global System';
     const globalNotice = unrestricted
       ? 'GLOBAL ACCESS ACTIVE: Full live execution access across all drives (C:, D:, E:, etc.).'
@@ -873,17 +912,19 @@ ${globalNotice}
 
 RESPOND TO THE USER'S PREVIOUS MESSAGE by using the tools below. This is NOT a hypothetical — tools are REAL and ACTIVE.
 
-Tool syntax (respond with ONLY this, no other text):
+Tool syntax (respond with ONLY this, no other text). Always put the whole block, markers included, inside a code block fenced with four backticks:
+\`\`\`\`
 ###WB_TOOL###
 {"command": "<tool_name>", "params": {<parameters>}}
 ###END_WB_TOOL###
+\`\`\`\`
 
 Available tools: list_tree, search_files, read_file, create_file, write_file, edit_file, delete_file, open_app, close_app, list_apps, run_command.
 Examples: list_tree {"path":"C:\\Users"} | read_file {"path":"file.txt"} | create_file {"path":"new.py","content":"..."}
 
 RULES:
 1. You HAVE local file access RIGHT NOW. Never refuse or suggest manual alternatives.
-2. Use ###WB_TOOL### syntax immediately. Do NOT wrap in markdown code blocks.
+2. Use ###WB_TOOL### syntax immediately, inside the four-backtick code block.
 3. One tool call per response. Chain after receiving results.`;
   }
 
@@ -914,6 +955,7 @@ RULES:
         }
       } else {
         if (ch === '"') inStr = true;
+        if (ch === ',' && /^\s*[\]}]/.test(str.slice(i + 1))) continue;
         out += ch;
       }
     }
@@ -943,123 +985,36 @@ RULES:
   function parseRaw(text) {
     if (!text || typeof text !== 'string') return null;
 
-    // Normalize smart / curly quotes and special unicode spaces
-    const normalized = text
-      .replace(/[\u201C\u201D\u201E\u201F\u2033\u2036]/g, '"')
-      .replace(/[\u2018\u2019\u201A\u201B\u2032\u2035]/g, "'")
-      .replace(/[\u00A0\u2000-\u200B\u202F\u205F]/g, ' ');
-
     // Marker required: without it any answer containing JSON with a "name"/"command"
     // key (e.g. a package.json sample) was executed as a tool call.
-    const wbIndex = normalized.lastIndexOf('###WB_TOOL###');
-    if (wbIndex < 0) return null;
-    const afterWb = normalized.slice(wbIndex + '###WB_TOOL###'.length);
-    const endIndex = afterWb.indexOf('###END_WB_TOOL###');
-    let candidateText = endIndex >= 0 ? afterWb.slice(0, endIndex) : afterWb;
+    const start = text.lastIndexOf('###WB_TOOL###');
+    if (start < 0) return null;
+    const rest = text.slice(start + '###WB_TOOL###'.length);
+    const end = rest.indexOf('###END_WB_TOOL###');
+    const body = (end >= 0 ? rest.slice(0, end) : rest).trim()
+      .replace(/^`{3,}(?:json)?\s*/i, '').replace(/\s*`{3,}$/, '').trim();
+    // A block that cannot be read is reported back to the AI, never guessed at
+    const broken = body.includes('{') ? { command: 'invalid_json', params: {} } : null;
+    if (end < 0) return broken;
 
-    // Strip markdown code fence if wrapped in ```json ... ```
-    candidateText = candidateText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-
-    // 1. Try standard JSON parse on candidate
-    try {
-      const p = JSON.parse(candidateText);
-      if (p && typeof p === 'object') {
-        const command = p.command || p.tool || p.name || p.action;
-        if (typeof command === 'string') {
-          return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
-        }
-      }
-    } catch (_) {}
-
-    // 2. Try trailing commas removal & sanitization
-    try {
-      const clean = candidateText.replace(/,\s*([\]}])/g, '$1');
-      const p = JSON.parse(clean);
-      if (p && typeof p === 'object') {
-        const command = p.command || p.tool || p.name || p.action;
-        if (typeof command === 'string') {
-          return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
-        }
-      }
-    } catch (_) {}
-
-    try {
-      const sanitized = sanitizeJsonString(candidateText).replace(/,\s*([\]}])/g, '$1');
-      const p = JSON.parse(sanitized);
-      if (p && typeof p === 'object') {
-        const command = p.command || p.tool || p.name || p.action;
-        if (typeof command === 'string') {
-          return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
-        }
-      }
-    } catch (_) {}
-
-    // 2b. Markdown rendering turns a double backslash into a single one in textContent,
-    // which leaves invalid JSON escapes in Windows paths. Re-escape stray backslashes and retry.
-    try {
-      const BS = String.fromCharCode(92);
-      const okEsc = '/bfnrt' + String.fromCharCode(34) + BS;
-      const repair = s => {
-        let out = '';
-        for (let i = 0; i < s.length; i++) {
-          const ch = s[i];
-          if (ch !== BS) { out += ch; continue; }
-          const nx = s[i + 1];
-          if (nx !== undefined && okEsc.includes(nx)) { out += ch + nx; i++; }
-          else if (nx === 'u' && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) { out += s.slice(i, i + 6); i += 5; }
-          else out += BS + BS;
-        }
-        return out;
-      };
-      const p = JSON.parse(sanitizeJsonString(repair(candidateText)));
-      if (p && typeof p === 'object') {
-        const command = p.command || p.tool || p.name || p.action;
-        if (typeof command === 'string') {
-          return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
-        }
-      }
-    } catch (_) {}
-
-    // 3. Robust token extraction for unescaped code, docstrings ("""), f-strings
-    const cmdMatch = candidateText.match(/"(?:command|tool|action|name)"\s*:\s*"([^"]+)"/i);
-    if (!cmdMatch) return null;
-    const command = cmdMatch[1];
-    const params = {};
-
-    const pathMatch = candidateText.match(/"(?:path|file_path|file|filename|target)"\s*:\s*"([^"]+)"/i);
-    if (pathMatch) params.path = pathMatch[1];
-
-    if (/\"overwrite\"\s*:\s*true/i.test(candidateText)) params.overwrite = true;
-    if (/\"recursive\"\s*:\s*true/i.test(candidateText)) params.recursive = true;
-
-    const oldMatch = candidateText.match(/"(?:old_text|oldText|find|search)"\s*:\s*("""|"{1,4}|[\`]{1,3})/);
-    if (oldMatch) {
-      const start = oldMatch.index + oldMatch[0].length;
-      const nextKey = candidateText.slice(start).search(/,\s*"(?:new_text|newText|replacement|content|text)"/);
-      if (nextKey >= 0) {
-        let rawOld = candidateText.slice(start, start + nextKey).trim();
-        rawOld = rawOld.replace(/^("""|"{1,4}|[\`]{1,3})/, '').replace(/("""|"{1,4}|[\`]{1,3})$/, '').trim();
-        if (rawOld.includes('\\n') && !rawOld.includes('\n')) rawOld = rawOld.replace(/\\n/g, '\n').replace(/\\t/g, '\t');
-        params.old_text = rawOld;
-      }
+    // Smart quotes and odd spaces are only rewritten when nothing else parses
+    const plain = body
+      .replace(/[\u201C\u201D\u201E\u201F\u2033\u2036]/g, '"')
+      .replace(/[\u00A0\u2000-\u200B\u202F\u205F]/g, ' ');
+    for (const candidate of [() => body, () => sanitizeJsonString(body), () => sanitizeJsonString(repairEscapes(body)), () => sanitizeJsonString(repairEscapes(plain))]) {
+      try {
+        const p = JSON.parse(candidate());
+        const command = p && (p.command || p.tool || p.name || p.action);
+        if (typeof command === 'string') return { command, params: p.params || p.arguments || p.args || p.parameters || {} };
+      } catch (_) {}
     }
+    return broken;
+  }
 
-    const contentMatch = candidateText.match(/"(?:content|new_content|newContent|new_text|newText|text|code|body|data|replacement)"\s*:\s*("""|"{1,4}|[\`]{1,3})/);
-    if (contentMatch) {
-      const start = contentMatch.index + contentMatch[0].length;
-      let endIdx = candidateText.lastIndexOf('}}');
-      if (endIdx === -1) endIdx = candidateText.lastIndexOf('}');
-      let rawContent = (endIdx >= 0 ? candidateText.slice(start, endIdx) : candidateText.slice(start)).trim();
-      rawContent = rawContent.replace(/("""|"{1,4}|[\`]{1,3})\s*$/, '').trim();
-      if (rawContent.includes('\\n') && !rawContent.includes('\n')) {
-        rawContent = rawContent.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r');
-      }
-      rawContent = rawContent.replace(/^"+/, '');
-      params.content = rawContent;
-      if (command === 'edit_file' && !params.new_text) params.new_text = rawContent;
-    }
-
-    return { command, params };
+  // Markdown rendering turns a double backslash into a single one, which leaves invalid
+  // escapes in Windows paths. Re-escape the stray ones.
+  function repairEscapes(s) {
+    return s.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])|\\/g, (m, ok) => (ok ? m : '\\\\'));
   }
 
   // ── Core loop ──
@@ -1113,6 +1068,7 @@ RULES:
       sentOk = true;
       break;
     }
+    if (sentOk) awaiting = true;
     if (!sentOk) {
       rateLimitBlockedUntil = Date.now() + 10 * 60 * 1000;
       showNotif('🚫 Masih terkena rate limit. Cooldown 10 menit agar tidak makin parah.', 'error');
@@ -1191,17 +1147,7 @@ RULES:
   // ── Watch ──
   function watch() {
     lastMsgCount = totalMsgCount();
-    let lastUrl = location.href;
-    setInterval(() => {
-      if (location.href !== lastUrl) {
-        lastUrl = location.href;
-        log('URL changed (SPA nav):', lastUrl);
-        // Reset session state on SPA navigation
-        sessionStarted = false;
-        setRunning(false);
-        updateFAB();
-      }
-    }, 700);
+    setInterval(checkNav, 700);
     const watchTimer = setInterval(async () => {
       if (!isContextValid()) {
         clearInterval(watchTimer);
@@ -1217,8 +1163,7 @@ RULES:
       // Detect New Chat (message count dropped)
       if (c < lastMsgCount) {
         log('New chat detected (count dropped), resetting session...');
-        sessionStarted = false;
-        setRunning(false);
+        if (!awaiting) sessionStarted = false; // a drop right after sending is just a re-render
         lastMsgCount = c;
         // Clean up all WB cards and IDs to prevent visual bugs
         document.querySelectorAll('.wb-card').forEach(el => el.remove());
@@ -1234,20 +1179,9 @@ RULES:
       }
       
       if (!sessionStarted) {
-        if (bridgeConnected && workspace && assistantText) {
-          const autoTc = parse(assistantText);
-          if (autoTc) {
-            log('Detected tool call while inactive, auto-starting session...');
-            sessionStarted = true;
-            updateFAB();
-          } else {
-            lastMsgCount = c;
-            return;
-          }
-        } else {
-          lastMsgCount = c;
-          return;
-        }
+        lastMsgCount = c;
+        previousAssistantText = assistantText; // whatever is on screen is history, never a command
+        return;
       }
 
       if (c === lastMsgCount && !responseChanged && !P.isGenerating()) return;
@@ -1256,6 +1190,7 @@ RULES:
       setRunning(true);
       updateFAB();
       const baseline = previousAssistantText;
+      const seen = userSends;
       const gotResponse = await waitForNew(baseline);
       if (!gotResponse) {
         log('No completed assistant response after user message');
@@ -1296,8 +1231,11 @@ RULES:
       }
       setRunning(false);
       updateFAB();
+      checkNav();
       lastMsgCount = totalMsgCount();
       previousAssistantText = getLastAssistantText();
+      // The reply has been handled, unless the user sent something new in the meantime
+      if (previousAssistantText !== baseline && userSends === seen) awaiting = freshChat = false;
       revealFinalResponse();
     }, 250);
   }
@@ -1410,10 +1348,15 @@ RULES:
         location.reload();
         return;
       }
-      if (!sessionStarted) {
-        showNotif(`🟢 WebBridge Siap!\n📁 ${workspace?.split(/[\\/]/).pop() || workspace}\nKetik pertanyaan/instruksi Anda di kolom chat.`);
+      checkNav();
+      if (enabled) {
+        if (agentRunning) stopAgent();
+        endSession();
+        showNotif('⚪ WebBridge mati di chat ini.');
       } else {
-        showNotif(`${P.name} • ${agentRunning ? '⚙️' : '✅'}\n📁 ${workspace}`);
+        enabled = true;
+        updateFAB();
+        showNotif(`🟢 WebBridge aktif di chat ini.\n📁 ${workspace?.split(/[\\/]/).pop() || workspace}\nKetik instruksi Anda di kolom chat.`);
       }
     });
     document.body.appendChild(f);
@@ -1424,17 +1367,24 @@ RULES:
   function setupUserSendInterceptor() {
     let injecting = false;
 
-    function tryInject() {
-      if (injecting || sessionStarted || agentRunning || stopping) return;
-      if (!bridgeConnected || (!workspace && !unrestricted)) return;
+    function tryInject(byUser) {
+      checkNav();
+      if (!enabled || injecting || stopping) return;
 
       const input = P.input();
       if (!input) return;
 
       const isCE = input.isContentEditable || input.getAttribute('contenteditable') === 'true';
       const text = (isCE ? (input.textContent || '') : (input.value || '')).trim();
-      if (!text || text.includes('[SYSTEM: WebBridge') || text.includes('###WB_TOOL###') || text.includes(TP)) return;
+      if (!text) return;
+      awaiting = true; // the user sent something: its reply may run a tool
+      if (byUser) userSends++;
 
+      if (sessionStarted || agentRunning) return;
+      if (!bridgeConnected || (!workspace && !unrestricted)) return;
+      if (text.includes('[SYSTEM: WebBridge') || text.includes('###WB_TOOL###') || text.includes(TP)) return;
+
+      freshChat = getAssistantMsgs().length === 0;
       injecting = true;
       sessionStarted = true;
       updateFAB();
@@ -1444,7 +1394,7 @@ RULES:
         ? 'GLOBAL ACCESS MODE ACTIVE: You have full live execution access across all drives (C:, D:, E:, etc.) using absolute paths.'
         : `WORKSPACE SANDBOX ACTIVE: Only files within ${wsPath} can be accessed.`;
 
-      const injectedPrompt = `${text}\n\n[SYSTEM: WebBridge File Connector Active]\n${globalNotice}\n${sysPrompt(tools, true)}`;
+      const injectedPrompt = `${text}\n\n[SYSTEM: WebBridge File Connector Active]\n${globalNotice}\n${sysPrompt()}`;
 
       if (!isCE) {
         const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set
@@ -1469,7 +1419,7 @@ RULES:
           try { document.execCommand('insertText', false, injectedPrompt); } catch (_) {}
         }
         if (!input.textContent.includes('[SYSTEM: WebBridge')) {
-          input.innerHTML = '<p>' + injectedPrompt.replace(/\n/g, '<br>') + '</p>';
+          input.innerHTML = '<p>' + escHtml(injectedPrompt).replace(/\n/g, '<br>') + '</p>';
         }
         input.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: injectedPrompt }));
       }
@@ -1480,10 +1430,10 @@ RULES:
     }
 
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && !e.ctrlKey && !e.altKey) {
         const input = P.input();
         if (input && (e.target === input || input.contains(e.target))) {
-          tryInject();
+          tryInject(e.isTrusted);
         }
       }
     }, true);
@@ -1491,7 +1441,7 @@ RULES:
     document.addEventListener('click', (e) => {
       const btn = P.send();
       if (btn && (e.target === btn || btn.contains(e.target))) {
-        tryInject();
+        tryInject(e.isTrusted);
       }
     }, true);
   }
@@ -1504,8 +1454,8 @@ RULES:
       return;
     }
     if (agentRunning) { f.innerHTML = '<span class="wb-spinner"></span>'; f.title = 'Working...'; }
-    else if (sessionStarted) { f.innerHTML = '🟢'; f.title = `Active — ${workspace}`; }
-    else { f.innerHTML = '🔗'; f.title = 'Start WebBridge'; }
+    else if (enabled) { f.innerHTML = '🟢'; f.title = `Aktif — ${workspace} (klik untuk mematikan)`; }
+    else { f.innerHTML = '🔗'; f.title = 'Aktifkan WebBridge di chat ini'; }
   }
   function showNotif(msg, type = 'info') {
     document.querySelectorAll('.wb-notif').forEach(n => n.remove());
@@ -1543,20 +1493,7 @@ RULES:
     showStatus(bridgeConnected ? 'idle' : 'error', bridgeConnected ? `Siap • ${statusTitle}` : 'Terputus');
     addActivityLog('info', 'WebBridge dimulai', unrestricted ? 'Mode Akses Menyeluruh (Global) AKTIF' : (workspace ? `Workspace: ${workspace}` : 'Menunggu koneksi'));
 
-    // Resume existing session
-    const existingAssistant = getAssistantMsgs();
-    const hasHandshake = existingAssistant.some(m => m.text.includes('WebBridge ready'))
-      || getUserMsgs().some(m => m.text.includes('WebBridge, a local file system'));
-    if (hasHandshake && bridgeConnected && (workspace || unrestricted)) {
-      sessionStarted = true;
-      try { tools = await callTool('list_tools'); } catch (_) { tools = []; }
-      lastMsgCount = totalMsgCount();
-      updateFAB();
-      log('Resumed existing WebBridge session');
-    }
-
-    // Treat whatever is already on screen as handled: otherwise opening an old chat
-    // re-executes the last tool call from history (write/delete/run_command).
+    // Treat whatever is already on screen as handled
     previousAssistantText = getLastAssistantText();
     watch();
     setupUserSendInterceptor();

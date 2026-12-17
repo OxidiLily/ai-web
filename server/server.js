@@ -19,9 +19,10 @@ class BridgeError extends Error {
 }
 
 // ── Workspace ──
-const cliWorkspace = process.argv[2];
+const cliWorkspace = process.argv.slice(2).find(a => !a.startsWith('--'));
+// The id Chrome derives from "key" in extension/manifest.json
+const EXTENSION_ORIGIN = 'chrome-extension://edfdaebedkbnkhkogkggfhkfmcjimmbg';
 const WORKSPACE_FILE = path.join(__dirname, 'workspace.json');
-const TOOL_CATALOGUE = JSON.parse(fs.readFileSync(path.join(__dirname, 'tool-catalogue.json'), 'utf-8'));
 const IGNORE = new Set([
   'node_modules', '.git', '__pycache__', '.venv', 'dist', 'build',
   '.next', '.cache', '.DS_Store', 'Thumbs.db'
@@ -146,25 +147,15 @@ function safePath(p) {
     throw new BridgeError(`Path outside workspace: ${p}`, 'OUTSIDE_WORKSPACE');
   }
 
-  // Cek symlink: path nyata harus tetap di dalam workspace
-  try {
-    const realPath = fs.realpathSync(resolved);
-    const realWsPath = fs.realpathSync(wsResolved);
-    if (!isPathInside(realWsPath, realPath)) {
-      throw new BridgeError(`Path resolves outside workspace via symlink: ${p}`, 'SYMLINK_OUTSIDE');
-    }
-  } catch (e) {
-    if (e.code !== 'ENOENT') throw e;
-    // ENOENT: file belum ada (create). Periksa direktori induknya.
-    try {
-      const parentReal = fs.realpathSync(path.dirname(resolved));
-      const realWsPath = fs.realpathSync(wsResolved);
-      if (!isPathInside(realWsPath, parentReal)) {
-        throw new BridgeError(`Parent resolves outside workspace: ${p}`, 'SYMLINK_OUTSIDE');
-      }
-    } catch (parentErr) {
-      if (parentErr.code !== 'ENOENT') throw parentErr;
-    }
+  // The deepest part that exists must really be inside the workspace (symlinks and junctions).
+  // lstat, not exists: a dangling link is there too, and writing through it would leave the workspace.
+  let probe = resolved;
+  while (!fs.lstatSync(probe, { throwIfNoEntry: false }) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+  let real;
+  try { real = fs.realpathSync(probe); }
+  catch (_) { throw new BridgeError(`Path goes through a broken link: ${p}`, 'SYMLINK_OUTSIDE'); }
+  if (!isPathInside(fs.realpathSync(wsResolved), real)) {
+    throw new BridgeError(`Path resolves outside workspace via symlink: ${p}`, 'SYMLINK_OUTSIDE');
   }
 
   return resolved;
@@ -174,7 +165,7 @@ function normalizeRelPath(p) {
   if (!p) return '.';
   let s = cleanPathStr(p);
   // Strip leading / or \ on Windows unless absolute with drive letter (e.g. /server/server.js -> server/server.js)
-  if (/^[/\\](?![a-zA-Z]:)/.test(s)) {
+  if (process.platform === 'win32' && /^[/\\](?![a-zA-Z]:)/.test(s)) {
     s = s.replace(/^[/\\]+/, '');
   }
   return s || '.';
@@ -355,22 +346,21 @@ function replaceText(content, oldText, newText, replaceAll = false) {
   if (strippedCount === 1 || (strippedCount > 1 && replaceAll)) {
     const lines = normContent.split('\n');
     const oldLines = normOld.split('\n').map(l => l.trimEnd());
+    const newLines = normNew.split('\n');
+    let replacedCount = 0;
     for (let i = 0; i <= lines.length - oldLines.length; i++) {
-      let match = true;
-      for (let j = 0; j < oldLines.length; j++) {
-        if (lines[i + j].trimEnd() !== oldLines[j]) {
-          match = false;
-          break;
-        }
-      }
-      if (match) {
-        lines.splice(i, oldLines.length, ...normNew.split('\n'));
-        const replaced = lines.join('\n');
-        return {
-          content: origEol === '\r\n' ? replaced.replace(/\n/g, '\r\n') : replaced,
-          count: 1
-        };
-      }
+      if (!oldLines.every((l, j) => lines[i + j].trimEnd() === l)) continue;
+      lines.splice(i, oldLines.length, ...newLines);
+      replacedCount++;
+      if (!replaceAll) break;
+      i += newLines.length - 1;
+    }
+    if (replacedCount) {
+      const replaced = lines.join('\n');
+      return {
+        content: origEol === '\r\n' ? replaced.replace(/\n/g, '\r\n') : replaced,
+        count: replacedCount
+      };
     }
   }
 
@@ -382,6 +372,22 @@ function replaceText(content, oldText, newText, replaceAll = false) {
 }
 
 
+
+// A missing or misspelled key must not be read as "replace with nothing"
+function pickNewText(o) {
+  const val = o.new_text ?? o.newText ?? o.new_content ?? o.newContent ?? o.replace ?? o.replace_text ?? o.replacement ?? o.content ?? o.text;
+  if (val === undefined || val === null) {
+    throw new BridgeError(`new_text is required (use "" to delete). Got keys: ${Object.keys(o).join(', ')}`, 'INVALID_PARAM');
+  }
+  return String(val);
+}
+
+// open_app/close_app go through a shell, where these characters start another command
+function rejectShellChars(value) {
+  if (/[&|<>^"%\r\n]/.test(value)) {
+    throw new BridgeError(`Characters & | < > ^ " % are not allowed in: ${value}`, 'INVALID_PARAM');
+  }
+}
 
 // ── Handlers ──
 // Child processes started by run_command that are still running (for the Stop button)
@@ -406,7 +412,7 @@ const handlers = {
 
   get_info: (payload, id) => ({
     id, type: 'result',
-    payload: { version: VERSION, platform: process.platform, workspace, unrestricted, tools: TOOL_CATALOGUE }
+    payload: { version: VERSION, platform: process.platform, workspace, unrestricted }
   }),
 
   set_unrestricted: (payload, id) => {
@@ -504,30 +510,7 @@ const handlers = {
     };
   },
 
-  read_file_lines: (payload, id) => {
-    const filePath = getPath(payload);
-    if (!filePath) throw new BridgeError('path is required', 'INVALID_PARAM');
-    const lines = readText(resolveIn(filePath)).split('\n');
-    const totalLines = lines.length;
-    const start = Math.max(parseInt(payload.start_line || payload.startLine || payload.offset) || 1, 1);
-    const limit = parseInt(payload.limit || payload.max_lines);
-    const defaultEnd = limit ? start + limit - 1 : totalLines;
-    const end = Math.min(parseInt(payload.end_line || payload.endLine) || defaultEnd, totalLines);
-    const clampedStart = Math.min(start, totalLines || 1);
-    const clampedEnd = Math.max(clampedStart, end);
-    const selected = totalLines > 0 ? lines.slice(clampedStart - 1, clampedEnd) : [];
-    const numbered = selected.map((l, i) => `${clampedStart + i}: ${l}`).join('\n');
-    return {
-      id, type: 'result',
-      payload: {
-        path: filePath,
-        start_line: clampedStart,
-        end_line: clampedEnd,
-        total_lines: totalLines,
-        content: numbered
-      }
-    };
-  },
+  read_file_lines: (payload, id) => handlers.read_file({ ...payload, numbered: true }, id),
 
   read_files: (payload, id) => {
     const files = (payload.paths || payload.files || []).slice(0, 50).map(f => {
@@ -574,7 +557,7 @@ const handlers = {
     if (!oldText) {
       throw new BridgeError('old_text is required and cannot be empty', 'INVALID_PARAM');
     }
-    const newText = String(payload.new_text ?? payload.newText ?? payload.new_content ?? payload.newContent ?? payload.replace ?? payload.replace_text ?? payload.replacement ?? payload.content ?? payload.text ?? '');
+    const newText = pickNewText(payload);
     const replaceAll = Boolean(payload.replace_all || payload.replaceAll);
     let content = fs.readFileSync(p, 'utf-8');
     const res = replaceText(content, oldText, newText, replaceAll);
@@ -596,8 +579,7 @@ const handlers = {
       if (!oldText) {
         throw new BridgeError(`Edit #${i + 1}: old_text is required and cannot be empty`, 'INVALID_PARAM');
       }
-      const newText = String(e.new_text !== undefined ? e.new_text : (e.newText !== undefined ? e.newText : (e.replace !== undefined ? e.replace : (e.content !== undefined ? e.content : (e.text !== undefined ? e.text : '')))));
-      const res = replaceText(content, oldText, newText, false);
+      const res = replaceText(content, oldText, pickNewText(e), false);
       content = res.content;
     });
     fs.writeFileSync(p, content, 'utf-8');
@@ -626,7 +608,7 @@ const handlers = {
     }
     const stat = fs.statSync(p);
     if (stat.isDirectory()) {
-      const recursive = Boolean(payload.recursive ?? payload.force ?? true);
+      const recursive = Boolean(payload.recursive ?? payload.force ?? false);
       if (recursive) {
         fs.rmSync(p, { recursive: true, force: true });
       } else {
@@ -729,6 +711,7 @@ const handlers = {
   open_app: (payload, id) => {
     const target = cleanPathStr(payload.app || payload.name || payload.target || payload.path || payload.command);
     if (!target) throw new BridgeError('app name, file path, or target is required', 'INVALID_PARAM');
+    rejectShellChars(target);
     const child = spawn('cmd.exe', ['/c', 'start', '', target], { detached: true, stdio: 'ignore' });
     child.unref();
     return { id, type: 'result', payload: { launched: true, target } };
@@ -737,6 +720,7 @@ const handlers = {
   close_app: (payload, id) => {
     let proc = cleanPathStr(payload.app || payload.name || payload.process || payload.process_name);
     if (!proc) throw new BridgeError('app or process name is required', 'INVALID_PARAM');
+    rejectShellChars(proc);
     if (!proc.toLowerCase().endsWith('.exe')) proc += '.exe';
     return new Promise((resolve) => {
       exec(`taskkill /IM "${proc}" /F`, (err, stdout, stderr) => {
@@ -839,13 +823,9 @@ const wss = new WebSocketServer({
   maxPayload: 128 * 1024 * 1024,
   verifyClient: (info, cb) => {
     const origin = info.origin || '';
-    // Exact scheme/hostname match: prefix checks let http://localhost.evil.com through,
-    // and 'null' (sandboxed iframe on any site) must not reach run_command.
-    let u = null;
-    try { u = new URL(origin); } catch (_) {}
-    const ok = !origin ||
-      (u && ['chrome-extension:', 'moz-extension:', 'safari-web-extension:'].includes(u.protocol)) ||
-      (u && u.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(u.hostname));
+    // Browsers always send Origin, so only our extension gets in. No Origin means a local program,
+    // which already runs with the user's rights.
+    const ok = !origin || origin === EXTENSION_ORIGIN;
     if (ok) {
       cb(true);
     } else {
@@ -874,6 +854,11 @@ wss.on('connection', (ws, req) => {
       msg = JSON.parse(data.toString());
     } catch (e) {
       ws.send(JSON.stringify({ type: 'error', payload: { message: 'Invalid JSON', code: 'PARSE_ERROR' } }));
+      return;
+    }
+
+    if (!msg || typeof msg !== 'object') {
+      ws.send(JSON.stringify({ type: 'error', payload: { message: 'Message must be an object', code: 'PARSE_ERROR' } }));
       return;
     }
 

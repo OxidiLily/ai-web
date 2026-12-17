@@ -45,9 +45,9 @@ Bisa diganti kapan saja lewat popup WebBridge → Set Workspace. Bridge membatas
 ### 4. Gunakan
 
 - Buka Claude, Qwen, atau DeepSeek
-- Klik tombol 🔗 (kanan bawah) untuk mengaktifkan sesi WebBridge
+- Klik tombol 🔗 (kanan bawah) untuk mengaktifkan WebBridge **di chat itu**; klik lagi untuk mematikan. Setelah pindah chat atau reload, klik lagi
 - Chat seperti biasa: minta AI membaca, menulis, mengedit, atau mencari file di workspace kamu
-- WebBridge akan mengeksekusi perintah file tool secara otomatis di latar belakang dan AI akan membalas dengan jawaban final
+- WebBridge mengeksekusi tool file secara otomatis. `run_command`, `open_app`, `close_app`, dan hapus file/folder selalu minta persetujuan lewat dialog; dengan Global Access, tulis/pindah/salin juga
 
 ## Fitur
 
@@ -69,9 +69,12 @@ Bisa diganti kapan saja lewat popup WebBridge → Set Workspace. Bridge membatas
 ## Security
 
 - Server hanya bind ke `127.0.0.1` (tidak bisa diakses dari luar)
-- Semua operasi file di-sandbox ke workspace yang di-set
+- Operasi file di-sandbox ke workspace yang di-set. `run_command` **tidak** di-sandbox (workspace hanya folder awalnya), karena itu selalu minta persetujuan
+- AI tidak bisa mengubah workspace atau Global Access; hanya lewat popup
 - Path traversal dilindungi (tidak bisa akses file di luar workspace)
-- Proteksi symlink dan proteksi workspace root
+- Proteksi symlink/junction dan proteksi workspace root
+- Hapus folder berisi butuh `recursive: true`
+- WebSocket hanya menerima extension ini (ID dikunci lewat `key` di `manifest.json`) dan program lokal tanpa header `Origin`
 - Max file size 10MB
 - Max WebSocket payload 128MB
 
@@ -85,6 +88,13 @@ Saat agent berjalan, tombol **⏹ Stop** muncul di status bar (kanan bawah). Jik
 4. menandai jawaban yang terpotong sebagai "sudah ditangani" sehingga tool call setengah jadi tidak dieksekusi.
 
 Tool file yang sudah terkirim ke server (mis. `write_file`) berjalan sangat cepat dan tetap selesai; yang dibatalkan adalah langkah-langkah berikutnya.
+
+## Test
+
+```bash
+cd server && npm install && cd ..
+node --test test/content.test.js test/server.test.js test/background.test.js
+```
 
 ## Supported AI Sites
 

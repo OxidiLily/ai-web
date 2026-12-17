@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxevtjv8uLThuZvrY0VrOU4LNsBt9YCJmZwX/bzYOfvxqDoHheCOP6mO09T/aBfjn46CNQ1R4jrxtELj5dUcou9ajEs0gNajNNZ/o24mbXhRhPfpJcZ0Ac6OemEAQNW8MxtilU3RPcNqOXKp5Qcp8MhhRDyHOCe/7dnZmCJrbdk3Yi4Zfw/T8V5wcYNJUQcsFX9jEVCYdXDoiIIixmhzX4wzLtQJMlo+rLihLnX17bUeLBRK6uUMGYEgEHNJKp1r8DsCMng+hH7hEpDWUhkcngORo6UkRpZaCotX5CMZbcJ0m0CDTBwgficdlzEZmjQb5puukKrqfQ4xGCa27aqMc0wIDAQAB",
   "name": "WebBridge - AI File Connector (Claude, Qwen & DeepSeek)",
   "version": "1.3.1",
   "description": "Connect Claude, Qwen, and DeepSeek chat to your local files via a local bridge server",
@@ -18,20 +19,6 @@
   "background": {
     "service_worker": "background.js"
   },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "tool-catalogue.json"
-      ],
-      "matches": [
-        "https://claude.ai/*",
-        "https://chat.qwen.ai/*",
-        "https://chat.qwenlm.ai/*",
-        "https://tongyi.aliyun.com/*",
-        "https://chat.deepseek.com/*"
-      ]
-    }
-  ],
   "content_scripts": [
     {
       "matches": [
